@@ -28,7 +28,7 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use clap::Parser;
 use serde::Deserialize;
 use serde_json::json;
@@ -347,7 +347,7 @@ async fn rest_delete(State(state): State<AppState>, Query(query): Query<ListQuer
     let (removed, kept): (Vec<Entry>, Vec<Entry>) = inner
         .entries
         .drain(..)
-        .partition(|e| ref_matches && e.key == query.key);
+        .partition(|e| ref_matches && e.key.starts_with(&query.key));
     inner.entries = kept;
     for entry in &removed {
         let _ = std::fs::remove_file(inner.blob_path(entry.id));
@@ -362,6 +362,23 @@ async fn rest_delete(State(state): State<AppState>, Query(query): Query<ListQuer
     let removed_json: Vec<serde_json::Value> = removed.iter().map(rest_entry_json).collect();
     Json(json!({ "total_count": removed_json.len(), "actions_caches": removed_json }))
         .into_response()
+}
+
+async fn rest_delete_by_id(
+    State(state): State<AppState>,
+    Path((_owner, _repo, id)): Path<(String, String, u64)>,
+) -> Response {
+    let mut inner = state.inner.lock().unwrap();
+    let Some(position) = inner.entries.iter().position(|e| e.id == id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "message": "Not Found" })),
+        )
+            .into_response();
+    };
+    let removed = inner.entries.remove(position);
+    let _ = std::fs::remove_file(inner.blob_path(removed.id));
+    StatusCode::NO_CONTENT.into_response()
 }
 
 fn env_exports(base_url: &str) -> String {
@@ -418,6 +435,10 @@ async fn main() {
         .route(
             "/repos/{owner}/{repo}/actions/caches",
             get(rest_list).delete(rest_delete),
+        )
+        .route(
+            "/repos/{owner}/{repo}/actions/caches/{id}",
+            delete(rest_delete_by_id),
         )
         .with_state(state);
 

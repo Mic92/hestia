@@ -482,6 +482,29 @@ async fn rest_ref_scoping() {
 }
 
 #[tokio::test]
+async fn rest_delete_by_id_is_exact() {
+    let fake = FakeGha::start().await;
+    let http = reqwest::Client::new();
+    let twirp = fake.twirp(&http);
+    let rest = fake.rest(&http);
+
+    store_entry(&twirp, &http, "m#1", b"v1").await;
+    store_entry(&twirp, &http, "m#10", b"v10").await;
+
+    let listed = rest.list_caches("m#").await.unwrap();
+    let v1 = listed.iter().find(|entry| entry.key == "m#1").unwrap();
+
+    // Deleting m#1 by id removes only m#1 and leaves m#10 intact.
+    assert!(rest.delete_by_id(v1.id).await.unwrap());
+    // Deleting the same id again is idempotent (404 -> false).
+    assert!(!rest.delete_by_id(v1.id).await.unwrap());
+
+    let remaining = rest.list_caches("m#").await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].key, "m#10");
+}
+
+#[tokio::test]
 async fn eviction_makes_entry_disappear() {
     let fake = FakeGha::start().await;
     let http = reqwest::Client::new();
