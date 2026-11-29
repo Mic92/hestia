@@ -797,6 +797,84 @@ async fn gc_never_deletes_packs_of_another_cache_version_namespace() {
     .await;
 }
 
+#[tokio::test]
+async fn gc_ignores_entries_on_other_refs() {
+    timed(async {
+        let fake = FakeGha::start().await;
+        let http = client();
+
+        // Populate a manifest and pack, then move them onto a PR ref so the
+        // default branch has no entries yet (issue #191).
+        let pr = SimCache::new(&fake, &http);
+        let app = SimPath::new("pr-app", 1, 60_000);
+        fake.set_clock(T0);
+        pr.push(
+            "12/merge",
+            std::slice::from_ref(&app),
+            std::slice::from_ref(&app),
+            T0,
+        )
+        .await;
+        let pr_keys: Vec<String> = fake
+            .rest(&http)
+            .list_caches("")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.key)
+            .collect();
+        assert!(!pr_keys.is_empty());
+        for key in &pr_keys {
+            fake.set_entry_ref(key, "refs/pull/12/merge");
+        }
+
+        // Main-branch GC is scoped to refs/heads/main: it sees no manifest and
+        // succeeds instead of tripping ManifestLookupInconsistent, and leaves
+        // the PR ref's packs and manifest untouched.
+        let main = SimCache {
+            http: http.clone(),
+            twirp: fake.twirp(&http),
+            rest: fake.rest(&http).with_ref("refs/heads/main"),
+        };
+        let t1 = T0 + 2 * HOUR;
+        fake.set_clock(t1);
+        let report = main.gc(GcPolicy::default()).run(false, t1).await.unwrap();
+        assert_eq!(report.orphans_deleted, 0);
+        assert_eq!(report.manifests_deleted, 0);
+
+        let pr_rest = fake.rest(&http).with_ref("refs/pull/12/merge");
+        let remaining = || async {
+            pr_rest
+                .list_caches("")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(remaining().await, pr_keys);
+
+        // Now populate refs/heads/main with its own m3#1 and pack, commit a
+        // second version, and run GC on main: main cleans up its own old
+        // manifest without touching the PR ref's same-key m3#1 or packs.
+        let main_app = SimPath::new("main-app", 2, 60_000);
+        main.push(
+            "main",
+            std::slice::from_ref(&main_app),
+            std::slice::from_ref(&main_app),
+            t1,
+        )
+        .await;
+        let t2 = t1 + 2 * HOUR;
+        fake.set_clock(t2);
+        let report = main.gc(GcPolicy::default()).run(false, t2).await.unwrap();
+        assert_eq!(report.manifests_deleted, 1);
+        assert_eq!(remaining().await, pr_keys);
+        main.assert_readable(&[&main_app]).await;
+    })
+    .await;
+}
+
 // ---------------------------------------------------------------------------
 // GC vs concurrent push
 // ---------------------------------------------------------------------------

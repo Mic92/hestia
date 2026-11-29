@@ -5,8 +5,8 @@
 //! **delete** cache entries:
 //!
 //! ```text
-//! GET    /repos/{repo}/actions/caches?key={prefix}&per_page=&page=
-//! DELETE /repos/{repo}/actions/caches?key={key}
+//! GET    /repos/{repo}/actions/caches?key={prefix}&ref={ref}&per_page=&page=
+//! DELETE /repos/{repo}/actions/caches?key={key}&ref={ref}
 //! ```
 //!
 //! The workflow needs `permissions: actions: write` for deletion.
@@ -25,6 +25,7 @@ const DEFAULT_API_URL: &str = "https://api.github.com";
 pub const ENV_GITHUB_TOKEN: &str = "GITHUB_TOKEN";
 pub const ENV_GITHUB_REPOSITORY: &str = "GITHUB_REPOSITORY";
 pub const ENV_GITHUB_API_URL: &str = "GITHUB_API_URL";
+pub const ENV_GITHUB_REF: &str = "GITHUB_REF";
 
 const PER_PAGE: u32 = 100;
 
@@ -230,6 +231,9 @@ pub struct RestClient {
     /// When the last mutating request was sent. Shared across clones so
     /// pacing holds globally, not per handle.
     last_mutation: Arc<tokio::sync::Mutex<Option<Instant>>>,
+    /// Git ref this client is scoped to, e.g. `refs/heads/main` or
+    /// `refs/pull/12/merge`. `None` addresses the whole repository.
+    git_ref: Option<String>,
 }
 
 impl RestClient {
@@ -247,6 +251,7 @@ impl RestClient {
             mutation_interval: MUTATION_INTERVAL,
             rate_limit_fallback_wait: RATE_LIMIT_FALLBACK_WAIT,
             last_mutation: Arc::new(tokio::sync::Mutex::new(None)),
+            git_ref: None,
         }
     }
 
@@ -259,6 +264,22 @@ impl RestClient {
         self.mutation_interval = mutation_interval;
         self.rate_limit_fallback_wait = rate_limit_fallback_wait;
         self
+    }
+
+    /// Narrow this client's listings and key deletes to one git ref.
+    pub fn with_ref(mut self, git_ref: impl Into<String>) -> Self {
+        self.git_ref = Some(git_ref.into());
+        self
+    }
+
+    /// Narrow this client to `GITHUB_REF` from the environment.
+    pub fn with_ref_from_env(self) -> Result<Self, Error> {
+        let git_ref =
+            std::env::var(ENV_GITHUB_REF).map_err(|_| Error::MissingEnv(ENV_GITHUB_REF))?;
+        if git_ref.is_empty() {
+            return Err(Error::MissingEnv(ENV_GITHUB_REF));
+        }
+        Ok(self.with_ref(git_ref))
     }
 
     /// Build a client from `GITHUB_TOKEN` / `GITHUB_REPOSITORY`
@@ -419,6 +440,9 @@ impl RestClient {
             if !key_prefix.is_empty() {
                 request = request.query(&[("key", key_prefix)]);
             }
+            if let Some(git_ref) = &self.git_ref {
+                request = request.query(&[("ref", git_ref)]);
+            }
             let list: CacheList = self.send(&url, request, false).await?;
             if list.total_count > max_total {
                 return Ok(None);
@@ -438,14 +462,18 @@ impl RestClient {
         }
     }
 
-    /// Delete all cache entries with exactly this key (across versions/refs).
-    /// Returns the deleted entries. Deleting a non-existent key is not an
-    /// error and returns an empty list (GC idempotence).
+    /// Delete cache entries matching `key` in this client's ref scope (the
+    /// whole repository when unscoped). Returns the deleted entries. Deleting a
+    /// non-existent key is not an error and returns an empty list (GC
+    /// idempotence).
     pub async fn delete_by_key(&self, key: &str) -> Result<Vec<CacheEntry>, Error> {
         let url = self.caches_url();
-        let request = self
+        let mut request = self
             .request(reqwest::Method::DELETE, &url)
             .query(&[("key", key)]);
+        if let Some(git_ref) = &self.git_ref {
+            request = request.query(&[("ref", git_ref)]);
+        }
         match self.send(&url, request, true).await {
             Ok(CacheList { actions_caches, .. }) => Ok(actions_caches),
             // GitHub returns 404 when nothing matched the key.

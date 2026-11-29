@@ -24,6 +24,10 @@
 //! either the old state or a state the next GC run converges from (orphaned
 //! uploads are cleaned by the orphan sweep once they are old enough).
 //!
+//! The REST client is scoped to the job's own git ref
+//! ([`RestClient::with_ref_from_env`]), so every listing and delete below
+//! addresses only this job's entries.
+//!
 //! Deletion is deferred and double-guarded (design model-checked in
 //! `docs/gc.als`):
 //!
@@ -1260,13 +1264,13 @@ pub async fn run(args: &GcArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let rest = match RestClient::from_env(http.clone()) {
+    let rest = match RestClient::from_env(http.clone()).and_then(RestClient::with_ref_from_env) {
         Ok(rest) => rest,
         Err(err) => {
             eprintln!(
                 "hestia gc: {err}\n\
-                 hint: GC needs GITHUB_TOKEN with `actions: write` permission and \
-                 GITHUB_REPOSITORY"
+                 hint: GC needs GITHUB_TOKEN with `actions: write` permission, \
+                 GITHUB_REPOSITORY, and GITHUB_REF"
             );
             return ExitCode::FAILURE;
         }
