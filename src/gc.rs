@@ -1188,9 +1188,13 @@ impl GcContext {
                 continue;
             };
             let age = now.saturating_sub(created);
+            // Delete by cache id, not by key: GitHub's delete-by-key filter is
+            // a prefix match, so deleting `m3#1` would also remove `m3#10`
+            // onwards (including the live head) and entries of other version
+            // namespaces.
             if index < newest
                 && age > self.policy.min_age
-                && !self.rest.delete_by_key(&entry.key).await?.is_empty()
+                && self.rest.delete_by_id(entry.id).await?
             {
                 deleted += 1;
             }

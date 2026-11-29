@@ -40,7 +40,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -134,16 +134,26 @@ impl Inner {
             .find(|e| e.git_ref == "refs/heads/main" && e.key == key && e.version == version)
     }
 
-    fn remove_by_key(&mut self, key: &str, git_ref: Option<&str>) -> Vec<Entry> {
-        let (removed, kept): (Vec<Entry>, Vec<Entry>) = self
-            .entries
-            .drain(..)
-            .partition(|e| e.key == key && git_ref.is_none_or(|r| e.git_ref == r));
+    fn remove_where(&mut self, predicate: impl Fn(&Entry) -> bool) -> Vec<Entry> {
+        let (removed, kept): (Vec<Entry>, Vec<Entry>) =
+            self.entries.drain(..).partition(|e| predicate(e));
         self.entries = kept;
         for entry in &removed {
             let _ = std::fs::remove_file(self.blob_path(entry.id));
         }
         removed
+    }
+
+    fn remove_by_key(&mut self, key: &str) -> Vec<Entry> {
+        self.remove_where(|e| e.key == key)
+    }
+
+    fn remove_by_prefix(&mut self, prefix: &str, git_ref: Option<&str>) -> Vec<Entry> {
+        self.remove_where(|e| e.key.starts_with(prefix) && git_ref.is_none_or(|r| e.git_ref == r))
+    }
+
+    fn remove_by_id(&mut self, id: u64) -> Option<Entry> {
+        self.remove_where(|e| e.id == id).into_iter().next()
     }
 }
 
@@ -529,7 +539,8 @@ async fn rest_delete(State(state): State<AppState>, Query(query): Query<ListQuer
             .into_response();
     }
     let mut inner = state.inner.lock().unwrap();
-    let removed = inner.remove_by_key(&query.key, query.git_ref.as_deref());
+    // GitHub's delete-by-key filter matches by prefix, not exact key.
+    let removed = inner.remove_by_prefix(&query.key, query.git_ref.as_deref());
     if removed.is_empty() {
         return (
             StatusCode::NOT_FOUND,
@@ -545,13 +556,28 @@ async fn rest_delete(State(state): State<AppState>, Query(query): Query<ListQuer
     .into_response()
 }
 
+async fn rest_delete_by_id(
+    State(state): State<AppState>,
+    Path((_owner, _repo, id)): Path<(String, String, u64)>,
+) -> Response {
+    let mut inner = state.inner.lock().unwrap();
+    if inner.remove_by_id(id).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "message": "Not Found" })),
+        )
+            .into_response();
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
 // ---------------------------------------------------------------------------
 // Test-only injection endpoints
 // ---------------------------------------------------------------------------
 
 async fn test_evict(State(state): State<AppState>, Query(query): Query<ListQuery>) -> Response {
     let mut inner = state.inner.lock().unwrap();
-    let removed = inner.remove_by_key(&query.key, None);
+    let removed = inner.remove_by_key(&query.key);
     Json(json!({ "evicted": removed.len() })).into_response()
 }
 
@@ -663,6 +689,10 @@ impl FakeGha {
             .route(
                 "/repos/{owner}/{repo}/actions/caches",
                 get(rest_list).delete(rest_delete),
+            )
+            .route(
+                "/repos/{owner}/{repo}/actions/caches/{id}",
+                delete(rest_delete_by_id),
             )
             .route("/test/evict", post(test_evict))
             .route("/test/expire-urls", post(test_expire_urls))
