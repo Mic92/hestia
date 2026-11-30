@@ -350,19 +350,57 @@ function warnIfHookCannotFire() {
 }
 
 /**
+ * Auto-discover local signing key names from readable Nix `secret-key-files`.
+ * Each Nix secret key file has the form `<key-name>:<base64-secret>`.
+ * Unreadable files (e.g. `0400 root:root` on multi-user installs) are skipped.
+ */
+function discoverLocalKeyNames() {
+  const cfg = spawnSync('nix', ['config', 'show', 'secret-key-files'], {
+    encoding: 'utf8',
+    timeout: 5000,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  if (cfg.status !== 0 || !cfg.stdout) {
+    return [];
+  }
+  const names = new Set();
+  for (const filePath of cfg.stdout.trim().split(/\s+/).filter(Boolean)) {
+    try {
+      const content = fs.readFileSync(filePath, 'utf8').trim();
+      const name = content.split(':')[0];
+      if (name) {
+        names.add(name);
+      }
+    } catch {
+      // File may be missing or unreadable by non-root user.
+    }
+  }
+  return [...names];
+}
+
+/**
  * Extra `hestia serve` flags from optional inputs. Only emitted when set,
  * so older release binaries (which lack these flags) keep working with the
  * default inputs.
  */
 function serveFlags() {
   const flags = [];
-  if (getInput('upstream-cache-filter') === 'true') {
+  const filterEnabled = getInput('upstream-cache-filter') === 'true';
+  if (filterEnabled) {
     flags.push('--upstream-cache-filter');
   }
-  for (const name of getInput('upstream-cache-key-names').split(/\s+/).filter(Boolean)) {
+  const explicitUpstreamKeys = getInput('upstream-cache-key-names').split(/\s+/).filter(Boolean);
+  for (const name of explicitUpstreamKeys) {
     flags.push('--upstream-cache-key-name', name);
   }
-  for (const name of getInput('local-key-names').split(/\s+/).filter(Boolean)) {
+  const explicitLocalKeys = getInput('local-key-names').split(/\s+/).filter(Boolean);
+  const localKeys =
+    explicitLocalKeys.length > 0
+      ? explicitLocalKeys
+      : filterEnabled && explicitUpstreamKeys.length === 0
+        ? discoverLocalKeyNames()
+        : [];
+  for (const name of localKeys) {
     flags.push('--local-key-name', name);
   }
   if (getInput('filter-drv-closures') === 'true') {
