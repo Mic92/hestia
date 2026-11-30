@@ -56,7 +56,7 @@ inputs:
       instead of caching them. Saves GHA cache quota for projects with big
       nixpkgs closures.
     required: false
-    default: "false"
+    default: "true"
   upstream-cache-key-names:
     description: >
       Space-separated signing key names treated as upstream caches by

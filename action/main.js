@@ -356,7 +356,7 @@ function warnIfHookCannotFire() {
  */
 function serveFlags() {
   const flags = [];
-  if (getInput('upstream-cache-filter') === 'true') {
+  if (getInput('upstream-cache-filter') !== 'false') {
     flags.push('--upstream-cache-filter');
   }
   for (const name of getInput('upstream-cache-key-names').split(/\s+/).filter(Boolean)) {
