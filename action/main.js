@@ -350,17 +350,54 @@ function warnIfHookCannotFire() {
 }
 
 /**
+ * Key names of the Nix `secret-key-files` (`<key-name>:<base64-secret>`)
+ * this user can read. Root-only key files, the usual multi-user setup, are
+ * skipped and need `local-key-names` instead.
+ */
+function discoverLocalKeyNames() {
+  const cfg = spawnSync('nix', ['config', 'show', 'secret-key-files'], {
+    encoding: 'utf8',
+    timeout: 5000,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  if (cfg.status !== 0) {
+    return [];
+  }
+  const names = new Set();
+  for (const file of cfg.stdout.split(/\s+/).filter(Boolean)) {
+    try {
+      const name = fs.readFileSync(file, 'utf8').split(':')[0].trim();
+      if (name) {
+        names.add(name);
+      }
+    } catch {
+      // missing or unreadable
+    }
+  }
+  return [...names];
+}
+
+/**
  * Extra `hestia serve` flags from optional inputs. Only emitted when set,
  * so older release binaries (which lack these flags) keep working with the
  * default inputs.
  */
 function serveFlags() {
   const flags = [];
-  if (getInput('upstream-cache-filter') === 'true') {
+  const filterEnabled = getInput('upstream-cache-filter') === 'true';
+  if (filterEnabled) {
     flags.push('--upstream-cache-filter');
   }
-  for (const name of getInput('upstream-cache-key-names').split(/\s+/).filter(Boolean)) {
+  const upstreamKeys = getInput('upstream-cache-key-names').split(/\s+/).filter(Boolean);
+  for (const name of upstreamKeys) {
     flags.push('--upstream-cache-key-name', name);
+  }
+  let localKeys = getInput('local-key-names').split(/\s+/).filter(Boolean);
+  if (localKeys.length === 0 && filterEnabled && upstreamKeys.length === 0) {
+    localKeys = discoverLocalKeyNames();
+  }
+  for (const name of localKeys) {
+    flags.push('--local-key-name', name);
   }
   if (getInput('filter-drv-closures') === 'true') {
     flags.push('--filter-drv-closures');
