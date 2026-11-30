@@ -12,6 +12,7 @@ setups, or hacking on hestia).
 | `--listen <ADDR>` | `127.0.0.1:37515` | Substituter HTTP address. |
 | `--idle-exit <SECONDS>` | — | Drain and exit after this much inactivity (fallback for setups without post steps). |
 | `--branch <NAME>` | `$GITHUB_REF_NAME`, else `local` | Branch part of the manifest root key. |
+| `--workflow <NAME>` | file name in `$GITHUB_WORKFLOW_REF`, else none | Workflow part of the manifest root key (left out when none). |
 | `--system <SYSTEM>` | detected | Nix system part of the root key (e.g. `x86_64-linux`). |
 | `--upstream-cache-filter` | off | Skip paths signed by an upstream cache instead of caching them (saves quota for big closures). |
 | `--upstream-cache-key-name <KEY_NAME>` | `cache.nixos.org-1` | Key names treated as upstream caches by the filter. Repeatable. |
@@ -55,7 +56,7 @@ Always exits 0 (a failing post-build-hook would fail the build).
 | `--dry-run` | off | Plan only; delete nothing. |
 | `--grace <DAYS>` | `3` | Unreachable paths are kept this long. |
 | `--push-ttl <DAYS>` | `14` | Recently pushed paths are kept, reachable or not. |
-| `--root-ttl <DAYS>` | `14` | Roots (branch+system pins) expire after this. |
+| `--root-ttl <DAYS>` | `14` | Roots (branch+workflow+system pins) expire after this. |
 | `--touch-age <DAYS>` | `4` | Idle packs get an LRU touch after this. |
 
 ## Environment variables
@@ -68,6 +69,7 @@ Always exits 0 (a failing post-build-hook would fail the build).
 | `GITHUB_REPOSITORY` | gc | `owner/repo`, set automatically in workflows. |
 | `GITHUB_API_URL` | gc | REST API base URL (override for GHES). |
 | `GITHUB_REF_NAME` | serve | Default for `--branch`. |
+| `GITHUB_WORKFLOW_REF` | serve | Its file name (e.g. `ci.yml`) is the default for `--workflow`. |
 | `GITHUB_RUN_ID` | serve | Roots written by the same workflow run merge by union (matrix legs); different runs replace each other's root. |
 | `HESTIA_LISTEN` | prefetch | Address exported by the action for the running Hestia server. |
 | `OUT_PATHS` | hook | Set by Nix when invoking the post-build-hook. |

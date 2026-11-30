@@ -51,6 +51,11 @@ pub struct ServeArgs {
     #[arg(long)]
     pub branch: Option<String>,
 
+    /// Workflow name for the manifest root key
+    /// [default: the file name in $GITHUB_WORKFLOW_REF, or none].
+    #[arg(long)]
+    pub workflow: Option<String>,
+
     /// Nix system string for the manifest root key [default: detected].
     #[arg(long)]
     pub system: Option<String>,
@@ -206,6 +211,7 @@ mod tests {
         assert_eq!(args.idle_exit, None);
 
         assert_eq!(args.branch, None);
+        assert_eq!(args.workflow, None);
         assert_eq!(args.system, None);
         assert!(!args.upstream_cache_filter);
         assert!(!args.filter_drv_closures);
@@ -228,6 +234,8 @@ mod tests {
             "120",
             "--branch",
             "main",
+            "--workflow",
+            "nightly.yml",
             "--system",
             "riscv64-linux",
             "--upstream-cache-filter",
@@ -248,6 +256,7 @@ mod tests {
         assert_eq!(args.listen, "0.0.0.0:8080");
         assert_eq!(args.idle_exit, Some(120));
         assert_eq!(args.branch.as_deref(), Some("main"));
+        assert_eq!(args.workflow.as_deref(), Some("nightly.yml"));
         assert_eq!(args.system.as_deref(), Some("riscv64-linux"));
         assert!(args.upstream_cache_filter);
         assert!(args.filter_drv_closures);

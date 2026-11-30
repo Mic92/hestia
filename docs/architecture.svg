@@ -75,11 +75,11 @@
   <!-- roots table -->
   <g>
     <rect x="150" y="366" width="320" height="24" rx="4" fill="#3f5e85"/>
-    <text x="160" y="383" class="h2">roots &#8212; branch-system &#8594; Root</text>
+    <text x="160" y="383" class="h2">roots &#8212; branch-workflow-system &#8594; Root</text>
     <rect x="150" y="390" width="320" height="58" fill="#ffffff" stroke="#cdd6e0"/>
-    <text x="160" y="408" class="m">main-x86_64-linux</text>
+    <text x="160" y="408" class="m">main-ci.yml-x86_64-linux</text>
     <text x="160" y="424" class="ms">paths: {a1f9&#8230;, 77be&#8230;}  updated, run_id</text>
-    <text x="160" y="441" class="m">512/merge-aarch64-darwin &#8230;</text>
+    <text x="160" y="441" class="m">512/merge-ci.yml-aarch64-darwin &#8230;</text>
   </g>
 
   <!-- paths table -->
