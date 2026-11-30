@@ -1,10 +1,11 @@
 //! Upstream-signature filtering.
 //!
 //! Opt-in (`hestia serve --upstream-cache-filter`): when enabled, anything
-//! carrying a signature from a trusted upstream cache (cache.nixos.org by
-//! default) is already served by that cache, so the write pipeline normally
-//! skips it to save GHA cache quota. By default the filter is off and everything
-//! is cached, upstream-served paths included.
+//! carrying a signature from an upstream cache is already served by that
+//! cache, so the write pipeline normally skips it to save GHA cache quota.
+//! Upstream keys are either listed by name or, with no list, every key
+//! that is not a local one. By default the filter is off and everything is
+//! cached, upstream-served paths included.
 //!
 //! The check is on the signature's *key name* only — no cryptographic
 //! verification. That is deliberate: a forged signature name in the local
@@ -18,8 +19,11 @@ pub const DEFAULT_UPSTREAM_KEYS: &[&str] = &["cache.nixos.org-1"];
 
 /// Decides whether a path counts as "already served by an upstream cache".
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UpstreamFilter {
-    trusted_keys: Vec<String>,
+pub enum UpstreamFilter {
+    /// Only paths signed by one of these exact key names count as upstream.
+    TrustedKeys(Vec<String>),
+    /// Any path carrying a signature outside `local_keys` counts as upstream.
+    AnySignedExcept(Vec<String>),
 }
 
 impl Default for UpstreamFilter {
@@ -32,17 +36,23 @@ impl Default for UpstreamFilter {
 impl UpstreamFilter {
     /// Filter that trusts exactly `keys` (replaces the default set).
     pub fn new(keys: impl IntoIterator<Item = String>) -> Self {
-        Self {
-            trusted_keys: keys.into_iter().collect(),
+        Self::TrustedKeys(keys.into_iter().collect())
+    }
+
+    /// Filter that treats any signature not in `local_keys` as upstream.
+    pub fn any_signed(local_keys: impl IntoIterator<Item = String>) -> Self {
+        Self::AnySignedExcept(local_keys.into_iter().collect())
+    }
+
+    /// True if `key_name` counts as an upstream signing key.
+    pub fn matches_key(&self, key_name: &str) -> bool {
+        match self {
+            Self::TrustedKeys(keys) => keys.iter().any(|key| key == key_name),
+            Self::AnySignedExcept(local_keys) => !local_keys.iter().any(|key| key == key_name),
         }
     }
 
-    /// True if `key_name` exactly matches a trusted upstream key.
-    pub fn matches_key(&self, key_name: &str) -> bool {
-        self.trusted_keys.iter().any(|key| key == key_name)
-    }
-
-    /// True if any of `signatures` was made by a trusted upstream key.
+    /// True if any of `signatures` was made by an upstream key.
     pub fn is_upstream_signed<'a>(
         &self,
         signatures: impl IntoIterator<Item = &'a Signature>,
