@@ -62,6 +62,13 @@ inputs:
       `upstream-cache-filter`. When omitted, any signed path is skipped.
     required: false
     default: ""
+  local-key-names:
+    description: >
+      Space-separated signing key names used by this runner's own builds (or
+      caches to mirror). Never skipped when `upstream-cache-filter` runs
+      without `upstream-cache-key-names`.
+    required: false
+    default: ""
   filter-drv-closures:
     description: >
       Apply upstream-cache-filter to registered derivation closures. Requires

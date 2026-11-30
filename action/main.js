@@ -362,6 +362,9 @@ function serveFlags() {
   for (const name of getInput('upstream-cache-key-names').split(/\s+/).filter(Boolean)) {
     flags.push('--upstream-cache-key-name', name);
   }
+  for (const name of getInput('local-key-names').split(/\s+/).filter(Boolean)) {
+    flags.push('--local-key-name', name);
+  }
   if (getInput('filter-drv-closures') === 'true') {
     flags.push('--filter-drv-closures');
   }
