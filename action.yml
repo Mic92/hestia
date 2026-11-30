@@ -65,6 +65,13 @@ inputs:
       `cache.nixos.org-1`).
     required: false
     default: ""
+  upstream-cache-key-ignore:
+    description: >
+      Space-separated signing key names to exclude from `upstream-cache-filter`
+      (useful when auto-discovering keys while still wanting Hestia to cache
+      a specific upstream).
+    required: false
+    default: ""
   filter-drv-closures:
     description: >
       Apply upstream-cache-filter to registered derivation closures. Requires

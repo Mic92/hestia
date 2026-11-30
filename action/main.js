@@ -420,18 +420,30 @@ function discoverUpstreamKeyNames() {
 function serveFlags() {
   const flags = [];
   const filterEnabled = getInput('upstream-cache-filter') === 'true';
-  if (filterEnabled) {
-    flags.push('--upstream-cache-filter');
-  }
   const explicitKeyNames = getInput('upstream-cache-key-names').split(/\s+/).filter(Boolean);
-  const keyNames =
-    explicitKeyNames.length > 0
-      ? explicitKeyNames
-      : filterEnabled
-        ? discoverUpstreamKeyNames()
-        : [];
-  for (const name of keyNames) {
-    flags.push('--upstream-cache-key-name', name);
+  const ignoredKeyNames = new Set(
+    getInput('upstream-cache-key-ignore').split(/\s+/).filter(Boolean)
+  );
+
+  if (filterEnabled) {
+    const rawKeyNames =
+      explicitKeyNames.length > 0 ? explicitKeyNames : discoverUpstreamKeyNames();
+    const keyNames = rawKeyNames.filter((name) => !ignoredKeyNames.has(name));
+
+    if (rawKeyNames.length > 0) {
+      if (keyNames.length > 0) {
+        flags.push('--upstream-cache-filter');
+        for (const name of keyNames) {
+          flags.push('--upstream-cache-key-name', name);
+        }
+      }
+    } else if (!ignoredKeyNames.has('cache.nixos.org-1')) {
+      flags.push('--upstream-cache-filter');
+    }
+  } else {
+    for (const name of explicitKeyNames) {
+      flags.push('--upstream-cache-key-name', name);
+    }
   }
   if (getInput('filter-drv-closures') === 'true') {
     flags.push('--filter-drv-closures');

@@ -83,6 +83,7 @@ integration tests use it.
 | `drain-timeout` | `300` | Seconds the post-job step waits for the final upload. |
 | `upstream-cache-filter` | `false` | Skip paths signed by an upstream cache instead of caching them (saves quota for big closures). |
 | `upstream-cache-key-names` | auto-discovered (fallback: `cache.nixos.org-1`) | Space-separated key names treated as upstream caches by the filter. Defaults to keys from `nix config show` and `./flake.nix` `nixConfig`. |
+| `upstream-cache-key-ignore` | — | Space-separated key names to exclude from `upstream-cache-filter` (e.g. to mirror a specific upstream cache while auto-discovering others). |
 | `filter-drv-closures` | `false` | Apply the upstream filter to registered derivation closures; requires `upstream-cache-filter`. Use `hestia prefetch` for bulk closure fetching. |
 | `read-only` | `false` | Substitute from the cache but never write to it (no post-build-hook, no drain). |
 | `no-closure` | `false` | Cache built paths only, without their runtime closure. |
