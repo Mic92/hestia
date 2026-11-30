@@ -114,12 +114,12 @@ serving. Any disagreement is a 404, and Nix falls through.
 
 ### Roots and GC
 
-What stays alive is decided by roots, one per branch and system (e.g.
-`main-x86_64-linux`). Every drain rewrites its root to the paths the
-job pushed or accessed. Roots from the same workflow run merge by
-union, so matrix legs accumulate into one closure no matter how far
-apart they finish; a later run replaces the root, which is what lets
-old closures die. The full GC story (mark, sweep, repack, eviction
+What stays alive is decided by roots, one per branch, workflow and
+system (e.g. `main-ci.yml-x86_64-linux`). Every drain rewrites its root
+to the paths the job pushed or accessed. Roots from the same workflow
+run merge by union, so matrix legs accumulate into one closure no matter
+how far apart they finish; a later run of the same workflow replaces the
+root, which is what lets old closures die. The full GC story (mark, sweep, repack, eviction
 touching) lives at the top of `src/gc.rs`.
 
 ### Crash safety

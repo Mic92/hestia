@@ -253,6 +253,8 @@ jobs:
           binary: ./hestia-bin/bin/hestia
           listen: 127.0.0.1:37516
           socket: /tmp/hestia-test/hook.sock
+      - name: The root key names the workflow
+        run: grep -F -- "(root key: $GITHUB_REF_NAME-ci.yml-" "$HESTIA_SERVE_LOG"
       - name: Build a run-unique derivation through the post-build-hook
         run: |
           set -euo pipefail
