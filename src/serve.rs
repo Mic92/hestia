@@ -573,11 +573,14 @@ pub async fn run(args: &ServeArgs) -> ExitCode {
     }
 
     // The filter is opt-in: by default everything is cached, upstream-served
-    // paths included. An empty filter skips nothing.
-    let upstream = if args.upstream_cache_filter {
-        UpstreamFilter::new(args.upstream_cache_key_names.iter().cloned())
-    } else {
+    // paths included. When enabled without explicit key names, any foreign
+    // signature (not in --local-key-name) is treated as upstream.
+    let upstream = if !args.upstream_cache_filter {
         UpstreamFilter::new(Vec::new())
+    } else if args.upstream_cache_key_names.is_empty() {
+        UpstreamFilter::any_signed(args.local_key_names.iter().cloned())
+    } else {
+        UpstreamFilter::new(args.upstream_cache_key_names.iter().cloned())
     };
 
     let branch = args
