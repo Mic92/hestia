@@ -350,16 +350,87 @@ function warnIfHookCannotFire() {
 }
 
 /**
+ * Extract key names (everything before `:`) from Nix public key strings.
+ */
+function parseKeyNames(keys) {
+  return keys.map((k) => String(k).split(':')[0]).filter(Boolean);
+}
+
+/**
+ * Auto-discover trusted public key names from the active Nix configuration
+ * (`nix config show --json`) and, if present, `./flake.nix` `nixConfig`.
+ * Returns `[]` if Nix is unavailable or no keys are found (letting
+ * `hestia serve` fall back to its built-in default `cache.nixos.org-1`).
+ */
+function discoverUpstreamKeyNames() {
+  const discovered = new Set();
+
+  const cfg = spawnSync('nix', ['config', 'show', '--json'], {
+    encoding: 'utf8',
+    timeout: 5000,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  if (cfg.status === 0 && cfg.stdout) {
+    try {
+      const parsed = JSON.parse(cfg.stdout);
+      const keys = parsed['trusted-public-keys']?.value || [];
+      for (const name of parseKeyNames(keys)) {
+        discovered.add(name);
+      }
+    } catch {
+      // Malformed JSON; ignore and continue to flake/default fallback.
+    }
+  }
+
+  const flakePath = path.join(process.cwd(), 'flake.nix');
+  if (fs.existsSync(flakePath)) {
+    const flakeExpr =
+      '(let f = import ./flake.nix; c = f.nixConfig or {}; toList = v: if builtins.isList v then v else builtins.filter (x: builtins.isString x && x != "") (builtins.split "[[:space:]]+" v); in (toList (c.extra-trusted-public-keys or [])) ++ (toList (c.trusted-public-keys or [])))';
+    const flakeEval = spawnSync(
+      'nix',
+      ['eval', '--impure', '--json', '--expr', flakeExpr],
+      {
+        encoding: 'utf8',
+        timeout: 5000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }
+    );
+    if (flakeEval.status === 0 && flakeEval.stdout) {
+      try {
+        const keys = JSON.parse(flakeEval.stdout);
+        if (Array.isArray(keys)) {
+          for (const name of parseKeyNames(keys)) {
+            discovered.add(name);
+          }
+        }
+      } catch {
+        // Ignore parse errors; system nix.conf keys still apply.
+      }
+    }
+  }
+
+  return [...discovered];
+}
+
+/**
  * Extra `hestia serve` flags from optional inputs. Only emitted when set,
  * so older release binaries (which lack these flags) keep working with the
  * default inputs.
  */
 function serveFlags() {
   const flags = [];
-  if (getInput('upstream-cache-filter') === 'true') {
+  const filterEnabled = getInput('upstream-cache-filter') === 'true';
+  if (filterEnabled) {
     flags.push('--upstream-cache-filter');
   }
-  for (const name of getInput('upstream-cache-key-names').split(/\s+/).filter(Boolean)) {
+  const explicitKeyNames = getInput('upstream-cache-key-names').split(/\s+/).filter(Boolean);
+  const keyNames =
+    explicitKeyNames.length > 0
+      ? explicitKeyNames
+      : filterEnabled
+        ? discoverUpstreamKeyNames()
+        : [];
+  for (const name of keyNames) {
     flags.push('--upstream-cache-key-name', name);
   }
   if (getInput('filter-drv-closures') === 'true') {

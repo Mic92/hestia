@@ -59,7 +59,9 @@ inputs:
   upstream-cache-key-names:
     description: >
       Space-separated signing key names treated as upstream caches by
-      `upstream-cache-filter`.
+      `upstream-cache-filter`. When omitted, auto-discovers key names from
+      `nix config show` and `./flake.nix` `nixConfig` (falling back to
+      `cache.nixos.org-1`).
     required: false
     default: ""
   filter-drv-closures:
