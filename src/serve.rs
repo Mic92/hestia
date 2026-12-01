@@ -586,6 +586,14 @@ pub async fn run(args: &ServeArgs) -> ExitCode {
         .or_else(|| std::env::var("GITHUB_REF_NAME").ok())
         .filter(|branch| !branch.is_empty())
         .unwrap_or_else(|| "local".to_string());
+    let workflow = args
+        .workflow
+        .clone()
+        .or_else(|| {
+            let workflow_ref = std::env::var("GITHUB_WORKFLOW_REF").ok()?;
+            pipeline::workflow_of_ref(&workflow_ref).map(str::to_string)
+        })
+        .filter(|workflow| !workflow.is_empty());
     let system = args.system.clone().unwrap_or_else(pipeline::current_system);
 
     // Explicit via --read-only, else set by the write probe spawned once
@@ -593,7 +601,7 @@ pub async fn run(args: &ServeArgs) -> ExitCode {
     let read_only = Arc::new(AtomicBool::new(args.read_only));
 
     let store_dir = store.store_dir().clone();
-    let root_key = pipeline::root_key(&branch, &system);
+    let root_key = pipeline::root_key(&branch, workflow.as_deref(), &system);
     let pipeline = PipelineContext {
         twirp: twirp.clone(),
         http: http.clone(),

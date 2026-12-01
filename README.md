@@ -185,20 +185,23 @@ rebuild, never wrong build inputs.
 ### Roots
 
 Every job records the paths it pushed and the paths it downloaded under a
-*root* named `<branch>-<system>`, e.g. `main-x86_64-linux`. The branch part
-comes from `$GITHUB_REF_NAME` (override with `--branch`), the system part is
-detected (override with `--system`). Anything reachable from a root survives
-garbage collection; everything else is deleted once it falls out of the push
-grace period.
+*root* named `<branch>-<workflow>-<system>`, e.g. `main-ci.yml-x86_64-linux`.
+The branch part comes from `$GITHUB_REF_NAME` (override with `--branch`), the
+workflow part is the workflow's file name in `$GITHUB_WORKFLOW_REF` (override
+with `--workflow`), and the system part is detected (override with
+`--system`). Anything reachable from a root survives garbage collection;
+everything else is deleted once it falls out of the push grace period.
 
 Matrix jobs of one workflow run share their root: their closures are
-unioned, however far apart the jobs finish. A new run replaces the root, so
-old closures become collectable.
+unioned, however far apart the jobs finish. A new run of the same workflow
+replaces the root, so old closures become collectable. Other workflows on the
+branch (a release or a scheduled workflow beside CI) keep roots of their own,
+so none of them evicts what another still needs.
 
-Pull requests get their own roots (`123/merge-x86_64-linux`), so a PR cannot
-evict paths the default branch still needs. Roots that stop being updated
-(merged PRs, deleted branches) expire after `--root-ttl` (14 days by
-default) and their paths become collectable.
+Pull requests get their own roots (`123/merge-ci.yml-x86_64-linux`), so a
+PR cannot evict paths the default branch still needs. Roots that stop being
+updated (merged PRs, deleted branches, renamed workflow files) expire
+after `--root-ttl` (14 days by default) and their paths become collectable.
 
 Roots are how hestia decides what is still alive. They are unrelated to
 GitHub's own cache access scoping (who may read or write entries, see
