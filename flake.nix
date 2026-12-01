@@ -2,15 +2,12 @@
   description = "Nix binary cache backed by the GitHub Actions cache";
 
   inputs.nixpkgs.url = "git+https://github.com/NixOS/nixpkgs?shallow=1&ref=nixpkgs-unstable";
-  inputs.treefmt-nix.url = "github:numtide/treefmt-nix";
-  inputs.treefmt-nix.inputs.nixpkgs.follows = "nixpkgs";
   inputs.crane.url = "github:ipetkov/crane";
 
   outputs =
     inputs@{
       self,
       nixpkgs,
-      treefmt-nix,
       crane,
     }:
     let
@@ -32,7 +29,7 @@
           }
         );
 
-      treefmt = eachSystem ({ pkgs, ... }: treefmt-nix.lib.evalModule pkgs ./nix/treefmt.nix);
+      treefmt = eachSystem ({ pkgs, ... }: import ./nix/treefmt.nix { inherit pkgs; });
 
       # Crane builds (package, clippy, tests) with shared dependency artifacts.
       # Linux targets musl, so CI tests the same static binaries releases
@@ -73,14 +70,14 @@
         }
       );
 
-      formatter = eachSystem ({ system, ... }: treefmt.${system}.config.build.wrapper);
+      formatter = treefmt;
 
       # Everything CI verifies: `nix flake check` runs the formatter check,
       # clippy, the test suite, and builds the package.
       checks = eachSystem (
         { pkgs, system, ... }:
         {
-          treefmt = treefmt.${system}.config.build.check self;
+          treefmt = treefmt.${system}.check self;
           package = self.packages.${system}.default;
           clippy = (craneFor pkgs).clippy;
           tests = (craneFor pkgs).tests;
