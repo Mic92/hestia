@@ -52,15 +52,23 @@ inputs:
     default: "300"
   upstream-cache-filter:
     description: >
-      Skip paths signed by an upstream cache (cache.nixos.org by default)
-      instead of caching them. Saves GHA cache quota for projects with big
-      nixpkgs closures.
+      Skip paths signed by an upstream cache instead of caching them. When
+      `upstream-cache-key-names` is omitted, any signed path is treated as
+      upstream. Saves GHA cache quota for projects with big nixpkgs closures.
     required: false
     default: "false"
   upstream-cache-key-names:
     description: >
       Space-separated signing key names treated as upstream caches by
-      `upstream-cache-filter`.
+      `upstream-cache-filter`. When omitted, any signed path is skipped.
+    required: false
+    default: ""
+  local-key-names:
+    description: >
+      Space-separated signing key names used by this runner's own builds (or
+      caches to mirror). Never skipped when `upstream-cache-filter` runs
+      without `upstream-cache-key-names`. Defaults to auto-detecting readable
+      `secret-key-files` from Nix config.
     required: false
     default: ""
   filter-drv-closures:

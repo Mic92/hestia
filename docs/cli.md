@@ -14,7 +14,8 @@ setups, or hacking on hestia).
 | `--branch <NAME>` | `$GITHUB_REF_NAME`, else `local` | Branch part of the manifest root key. |
 | `--system <SYSTEM>` | detected | Nix system part of the root key (e.g. `x86_64-linux`). |
 | `--upstream-cache-filter` | off | Skip paths signed by an upstream cache instead of caching them (saves quota for big closures). |
-| `--upstream-cache-key-name <KEY_NAME>` | `cache.nixos.org-1` | Key names treated as upstream caches by the filter. Repeatable. |
+| `--upstream-cache-key-name <KEY_NAME>` | any signed path | Key names treated as upstream caches by the filter (when omitted, any foreign-signed path is skipped). Repeatable. |
+| `--local-key-name <KEY_NAME>` | — | Key names used by this runner's own builds (never skipped when `--upstream-cache-key-name` is omitted). Repeatable. |
 | `--filter-drv-closures` | off | Apply the upstream filter to registered derivation closures. Requires `--upstream-cache-filter`; use `hestia prefetch` to retain bulk closure fetching. |
 | `--read-only` | off | Serve the cache for substitution but never write to it (no uploads, no manifest commits). |
 | `--no-closure` | off | Cache built paths only, without their runtime closure. |

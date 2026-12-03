@@ -82,7 +82,8 @@ integration tests use it.
 | `socket` | per-invocation temp path | Post-build-hook unix socket path. |
 | `drain-timeout` | `300` | Seconds the post-job step waits for the final upload. |
 | `upstream-cache-filter` | `false` | Skip paths signed by an upstream cache instead of caching them (saves quota for big closures). |
-| `upstream-cache-key-names` | `cache.nixos.org-1` | Space-separated key names treated as upstream caches by the filter. |
+| `upstream-cache-key-names` | any signed path | Space-separated key names treated as upstream caches by the filter (when omitted, any signed path is skipped). |
+| `local-key-names` | readable `secret-key-files` | Space-separated key names for local builds (or caches to mirror) that are never skipped when `upstream-cache-key-names` is omitted. |
 | `filter-drv-closures` | `false` | Apply the upstream filter to registered derivation closures; requires `upstream-cache-filter`. Use `hestia prefetch` for bulk closure fetching. |
 | `read-only` | `false` | Substitute from the cache but never write to it (no post-build-hook, no drain). |
 | `no-closure` | `false` | Cache built paths only, without their runtime closure. |
