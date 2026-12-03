@@ -91,9 +91,9 @@ integration tests use it.
 
 The cache needs a periodic GC run on the default branch: PR-scoped caches die
 with their branch, but the default branch scope grows forever unless
-something prunes it. Copy
-[`.github/workflows/gc.yml`](../.github/workflows/gc.yml) from the hestia
-repository as a starting point.
+something prunes it. Use `Mic92/hestia/gc@v3` on a schedule with
+`permissions: { actions: write, contents: read }` (see
+[`.github/workflows/gc.yml`](../.github/workflows/gc.yml) as an example).
 
 ## Permissions
 
