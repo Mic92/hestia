@@ -28,7 +28,7 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use clap::Parser;
 use serde::Deserialize;
 use serde_json::json;
@@ -280,6 +280,8 @@ async fn blob_get(
 struct ListQuery {
     #[serde(default)]
     key: String,
+    #[serde(default, rename = "ref")]
+    git_ref: Option<String>,
     #[serde(default)]
     page: Option<u64>,
     #[serde(default)]
@@ -304,10 +306,14 @@ fn rest_entry_json(entry: &Entry) -> serde_json::Value {
 
 async fn rest_list(State(state): State<AppState>, Query(query): Query<ListQuery>) -> Response {
     let inner = state.inner.lock().unwrap();
+    let ref_matches = query
+        .git_ref
+        .as_deref()
+        .is_none_or(|r| r == "refs/heads/main");
     let mut matching: Vec<&Entry> = inner
         .entries
         .iter()
-        .filter(|e| e.finalized && e.key.starts_with(&query.key))
+        .filter(|e| ref_matches && e.finalized && e.key.starts_with(&query.key))
         .collect();
     match (query.sort.as_deref(), query.direction.as_deref()) {
         (Some("created_at"), Some("asc")) => matching.sort_by_key(|e| e.created_at),
@@ -326,9 +332,22 @@ async fn rest_list(State(state): State<AppState>, Query(query): Query<ListQuery>
 }
 
 async fn rest_delete(State(state): State<AppState>, Query(query): Query<ListQuery>) -> Response {
+    if query.key.is_empty() {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "message": "key must not be empty" })),
+        )
+            .into_response();
+    }
+    let ref_matches = query
+        .git_ref
+        .as_deref()
+        .is_none_or(|r| r == "refs/heads/main");
     let mut inner = state.inner.lock().unwrap();
-    let (removed, kept): (Vec<Entry>, Vec<Entry>) =
-        inner.entries.drain(..).partition(|e| e.key == query.key);
+    let (removed, kept): (Vec<Entry>, Vec<Entry>) = inner
+        .entries
+        .drain(..)
+        .partition(|e| ref_matches && e.key.starts_with(&query.key));
     inner.entries = kept;
     for entry in &removed {
         let _ = std::fs::remove_file(inner.blob_path(entry.id));
@@ -345,6 +364,23 @@ async fn rest_delete(State(state): State<AppState>, Query(query): Query<ListQuer
         .into_response()
 }
 
+async fn rest_delete_by_id(
+    State(state): State<AppState>,
+    Path((_owner, _repo, id)): Path<(String, String, u64)>,
+) -> Response {
+    let mut inner = state.inner.lock().unwrap();
+    let Some(position) = inner.entries.iter().position(|e| e.id == id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "message": "Not Found" })),
+        )
+            .into_response();
+    };
+    let removed = inner.entries.remove(position);
+    let _ = std::fs::remove_file(inner.blob_path(removed.id));
+    StatusCode::NO_CONTENT.into_response()
+}
+
 fn env_exports(base_url: &str) -> String {
     [
         ("ACTIONS_RESULTS_URL", base_url),
@@ -352,6 +388,7 @@ fn env_exports(base_url: &str) -> String {
         ("GITHUB_API_URL", base_url),
         ("GITHUB_TOKEN", GITHUB_TOKEN),
         ("GITHUB_REPOSITORY", REPO),
+        ("GITHUB_REF", "refs/heads/main"),
     ]
     .map(|(k, v)| format!("export {k}={v}"))
     .join("\n")
@@ -398,6 +435,10 @@ async fn main() {
         .route(
             "/repos/{owner}/{repo}/actions/caches",
             get(rest_list).delete(rest_delete),
+        )
+        .route(
+            "/repos/{owner}/{repo}/actions/caches/{id}",
+            delete(rest_delete_by_id),
         )
         .with_state(state);
 

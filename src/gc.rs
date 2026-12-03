@@ -24,6 +24,10 @@
 //! either the old state or a state the next GC run converges from (orphaned
 //! uploads are cleaned by the orphan sweep once they are old enough).
 //!
+//! The REST client is scoped to the job's own git ref
+//! ([`RestClient::with_ref_from_env`]), so every listing and delete below
+//! addresses only this job's entries.
+//!
 //! Deletion is deferred and double-guarded (design model-checked in
 //! `docs/gc.als`):
 //!
@@ -1184,9 +1188,13 @@ impl GcContext {
                 continue;
             };
             let age = now.saturating_sub(created);
+            // Delete by cache id, not by key: GitHub's delete-by-key filter is
+            // a prefix match, so deleting `m3#1` would also remove `m3#10`
+            // onwards (including the live head) and entries of other version
+            // namespaces.
             if index < newest
                 && age > self.policy.min_age
-                && !self.rest.delete_by_key(&entry.key).await?.is_empty()
+                && self.rest.delete_by_id(entry.id).await?
             {
                 deleted += 1;
             }
@@ -1260,13 +1268,13 @@ pub async fn run(args: &GcArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let rest = match RestClient::from_env(http.clone()) {
+    let rest = match RestClient::from_env(http.clone()).and_then(RestClient::with_ref_from_env) {
         Ok(rest) => rest,
         Err(err) => {
             eprintln!(
                 "hestia gc: {err}\n\
-                 hint: GC needs GITHUB_TOKEN with `actions: write` permission and \
-                 GITHUB_REPOSITORY"
+                 hint: GC needs GITHUB_TOKEN with `actions: write` permission, \
+                 GITHUB_REPOSITORY, and GITHUB_REF"
             );
             return ExitCode::FAILURE;
         }

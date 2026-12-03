@@ -67,6 +67,7 @@ Always exits 0 (a failing post-build-hook would fail the build).
 | `GITHUB_TOKEN` | gc | GitHub REST API token (`actions: write`) for listing/deleting cache entries. |
 | `GITHUB_REPOSITORY` | gc | `owner/repo`, set automatically in workflows. |
 | `GITHUB_API_URL` | gc | REST API base URL (override for GHES). |
+| `GITHUB_REF` | gc | Full ref of the running job. Scopes GC cache listings and deletions to that ref. Set automatically by GitHub. |
 | `GITHUB_REF_NAME` | serve | Default for `--branch`. |
 | `GITHUB_RUN_ID` | serve | Roots written by the same workflow run merge by union (matrix legs); different runs replace each other's root. |
 | `HESTIA_LISTEN` | prefetch | Address exported by the action for the running Hestia server. |

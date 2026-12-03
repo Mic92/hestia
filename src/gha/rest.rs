@@ -5,8 +5,9 @@
 //! **delete** cache entries:
 //!
 //! ```text
-//! GET    /repos/{repo}/actions/caches?key={prefix}&per_page=&page=
-//! DELETE /repos/{repo}/actions/caches?key={key}
+//! GET    /repos/{repo}/actions/caches?key={prefix}&ref={ref}&per_page=&page=
+//! DELETE /repos/{repo}/actions/caches?key={key}&ref={ref}
+//! DELETE /repos/{repo}/actions/caches/{id}
 //! ```
 //!
 //! The workflow needs `permissions: actions: write` for deletion.
@@ -25,6 +26,7 @@ const DEFAULT_API_URL: &str = "https://api.github.com";
 pub const ENV_GITHUB_TOKEN: &str = "GITHUB_TOKEN";
 pub const ENV_GITHUB_REPOSITORY: &str = "GITHUB_REPOSITORY";
 pub const ENV_GITHUB_API_URL: &str = "GITHUB_API_URL";
+pub const ENV_GITHUB_REF: &str = "GITHUB_REF";
 
 const PER_PAGE: u32 = 100;
 
@@ -185,6 +187,7 @@ pub fn format_timestamp(seconds: u64) -> String {
 /// path bump it, which is what makes 1-byte Range reads work as GC touches.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CacheEntry {
+    pub id: u64,
     pub key: String,
     /// Cache `version` namespace the entry was created under (the value the
     /// Twirp client sent with CreateCacheEntry). Lets GC distinguish its own
@@ -230,6 +233,9 @@ pub struct RestClient {
     /// When the last mutating request was sent. Shared across clones so
     /// pacing holds globally, not per handle.
     last_mutation: Arc<tokio::sync::Mutex<Option<Instant>>>,
+    /// Git ref this client is scoped to, e.g. `refs/heads/main` or
+    /// `refs/pull/12/merge`. `None` addresses the whole repository.
+    git_ref: Option<String>,
 }
 
 impl RestClient {
@@ -247,6 +253,7 @@ impl RestClient {
             mutation_interval: MUTATION_INTERVAL,
             rate_limit_fallback_wait: RATE_LIMIT_FALLBACK_WAIT,
             last_mutation: Arc::new(tokio::sync::Mutex::new(None)),
+            git_ref: None,
         }
     }
 
@@ -259,6 +266,22 @@ impl RestClient {
         self.mutation_interval = mutation_interval;
         self.rate_limit_fallback_wait = rate_limit_fallback_wait;
         self
+    }
+
+    /// Narrow this client's listings and key deletes to one git ref.
+    pub fn with_ref(mut self, git_ref: impl Into<String>) -> Self {
+        self.git_ref = Some(git_ref.into());
+        self
+    }
+
+    /// Narrow this client to `GITHUB_REF` from the environment.
+    pub fn with_ref_from_env(self) -> Result<Self, Error> {
+        let git_ref =
+            std::env::var(ENV_GITHUB_REF).map_err(|_| Error::MissingEnv(ENV_GITHUB_REF))?;
+        if git_ref.is_empty() {
+            return Err(Error::MissingEnv(ENV_GITHUB_REF));
+        }
+        Ok(self.with_ref(git_ref))
     }
 
     /// Build a client from `GITHUB_TOKEN` / `GITHUB_REPOSITORY`
@@ -305,20 +328,20 @@ impl RestClient {
         *last = Some(Instant::now());
     }
 
-    /// Send a request and decode the response, waiting and retrying when
-    /// GitHub rate-limits it and retrying transient failures (5xx, dropped
-    /// connections) with bounded backoff. `mutating` requests are
-    /// additionally paced. Every request this client sends is idempotent
-    /// (listing pages, delete-by-key), so retrying is always safe.
+    /// Send a request, waiting and retrying when GitHub rate-limits it and
+    /// retrying transient failures (5xx, dropped connections) with bounded
+    /// backoff. `mutating` requests are additionally paced. Every request this
+    /// client sends is idempotent (listing pages, deletes), so retrying is
+    /// always safe.
     ///
-    /// Rate limits answer 403 or 429; a Retry-After header or a "rate
-    /// limit" message distinguishes them from a real permission error.
-    async fn send<T: serde::de::DeserializeOwned>(
+    /// Rate limits answer 403 or 429. A Retry-After header or a "rate limit"
+    /// message distinguishes them from a real permission error.
+    async fn send_raw(
         &self,
         url: &str,
         request: reqwest::RequestBuilder,
         mutating: bool,
-    ) -> Result<T, Error> {
+    ) -> Result<reqwest::Response, Error> {
         let mut attempts = 0;
         let mut transient_left = TRANSIENT_RETRIES;
         let mut transient_delay = TRANSIENT_RETRY_DELAY;
@@ -346,7 +369,7 @@ impl RestClient {
             };
             let status = response.status();
             if status.is_success() {
-                return Ok(response.json().await?);
+                return Ok(response);
             }
 
             if status.is_server_error() && transient_left > 0 {
@@ -381,6 +404,15 @@ impl RestClient {
             eprintln!("GitHub rate limit on {url}: waiting {wait:?} before retrying");
             tokio::time::sleep(wait).await;
         }
+    }
+
+    async fn send<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+        request: reqwest::RequestBuilder,
+        mutating: bool,
+    ) -> Result<T, Error> {
+        Ok(self.send_raw(url, request, mutating).await?.json().await?)
     }
 
     /// List all cache entries whose key starts with `key_prefix`
@@ -419,6 +451,9 @@ impl RestClient {
             if !key_prefix.is_empty() {
                 request = request.query(&[("key", key_prefix)]);
             }
+            if let Some(git_ref) = &self.git_ref {
+                request = request.query(&[("ref", git_ref)]);
+            }
             let list: CacheList = self.send(&url, request, false).await?;
             if list.total_count > max_total {
                 return Ok(None);
@@ -438,18 +473,40 @@ impl RestClient {
         }
     }
 
-    /// Delete all cache entries with exactly this key (across versions/refs).
-    /// Returns the deleted entries. Deleting a non-existent key is not an
-    /// error and returns an empty list (GC idempotence).
+    /// Delete every cache entry whose key starts with `key` in this client's
+    /// ref scope (the whole repository when unscoped). The prefix match means
+    /// a short key can remove unrelated entries. Returns the deleted entries.
+    /// Deleting a non-existent key is not an error and returns an empty list
+    /// (GC idempotence).
     pub async fn delete_by_key(&self, key: &str) -> Result<Vec<CacheEntry>, Error> {
         let url = self.caches_url();
-        let request = self
+        let mut request = self
             .request(reqwest::Method::DELETE, &url)
             .query(&[("key", key)]);
+        if let Some(git_ref) = &self.git_ref {
+            request = request.query(&[("ref", git_ref)]);
+        }
         match self.send(&url, request, true).await {
             Ok(CacheList { actions_caches, .. }) => Ok(actions_caches),
             // GitHub returns 404 when nothing matched the key.
             Err(Error::Status { status: 404, .. }) => Ok(Vec::new()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Delete the single cache entry with this numeric id
+    /// (`DELETE .../actions/caches/{id}`).
+    ///
+    /// Unlike [`Self::delete_by_key`], this avoids prefix matching and does not
+    /// delete same-key copies in other refs or cache versions. Returns `true`
+    /// if the entry was deleted, `false` if it was already gone (404, GC
+    /// idempotence).
+    pub async fn delete_by_id(&self, id: u64) -> Result<bool, Error> {
+        let url = format!("{}/{id}", self.caches_url());
+        let request = self.request(reqwest::Method::DELETE, &url);
+        match self.send_raw(&url, request, true).await {
+            Ok(_) => Ok(true),
+            Err(Error::Status { status: 404, .. }) => Ok(false),
             Err(err) => Err(err),
         }
     }
@@ -546,6 +603,7 @@ mod tests {
         }"#;
         let list: CacheList = serde_json::from_str(json).unwrap();
         assert_eq!(list.total_count, 1);
+        assert_eq!(list.actions_caches[0].id, 505);
         assert_eq!(list.actions_caches[0].key, "pack-abc123");
         assert_eq!(list.actions_caches[0].size_in_bytes, 1024);
     }
