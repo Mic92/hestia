@@ -276,12 +276,10 @@ impl RestClient {
 
     /// Narrow this client to `GITHUB_REF` from the environment.
     pub fn with_ref_from_env(self) -> Result<Self, Error> {
-        let git_ref =
-            std::env::var(ENV_GITHUB_REF).map_err(|_| Error::MissingEnv(ENV_GITHUB_REF))?;
-        if git_ref.is_empty() {
-            return Err(Error::MissingEnv(ENV_GITHUB_REF));
+        match std::env::var(ENV_GITHUB_REF) {
+            Ok(git_ref) if !git_ref.is_empty() => Ok(self.with_ref(git_ref)),
+            _ => Err(Error::MissingEnv(ENV_GITHUB_REF)),
         }
-        Ok(self.with_ref(git_ref))
     }
 
     /// Build a client from `GITHUB_TOKEN` / `GITHUB_REPOSITORY`
@@ -330,12 +328,12 @@ impl RestClient {
 
     /// Send a request, waiting and retrying when GitHub rate-limits it and
     /// retrying transient failures (5xx, dropped connections) with bounded
-    /// backoff. `mutating` requests are additionally paced. Every request this
-    /// client sends is idempotent (listing pages, deletes), so retrying is
-    /// always safe.
+    /// backoff. `mutating` requests are additionally paced. Every request
+    /// this client sends is idempotent (listing pages, deletes), so retrying
+    /// is always safe.
     ///
-    /// Rate limits answer 403 or 429. A Retry-After header or a "rate limit"
-    /// message distinguishes them from a real permission error.
+    /// Rate limits answer 403 or 429; a Retry-After header or a "rate
+    /// limit" message distinguishes them from a real permission error.
     async fn send_raw(
         &self,
         url: &str,
@@ -406,6 +404,7 @@ impl RestClient {
         }
     }
 
+    /// [`Self::send_raw`], decoding the JSON response body.
     async fn send<T: serde::de::DeserializeOwned>(
         &self,
         url: &str,
@@ -473,11 +472,10 @@ impl RestClient {
         }
     }
 
-    /// Delete every cache entry whose key starts with `key` in this client's
-    /// ref scope (the whole repository when unscoped). The prefix match means
-    /// a short key can remove unrelated entries. Returns the deleted entries.
-    /// Deleting a non-existent key is not an error and returns an empty list
-    /// (GC idempotence).
+    /// Delete all cache entries whose key starts with `key` (GitHub matches
+    /// by prefix here, too), across versions and within this client's ref
+    /// scope. Returns the deleted entries. Deleting a non-existent key is
+    /// not an error and returns an empty list (GC idempotence).
     pub async fn delete_by_key(&self, key: &str) -> Result<Vec<CacheEntry>, Error> {
         let url = self.caches_url();
         let mut request = self
@@ -494,13 +492,8 @@ impl RestClient {
         }
     }
 
-    /// Delete the single cache entry with this numeric id
-    /// (`DELETE .../actions/caches/{id}`).
-    ///
-    /// Unlike [`Self::delete_by_key`], this avoids prefix matching and does not
-    /// delete same-key copies in other refs or cache versions. Returns `true`
-    /// if the entry was deleted, `false` if it was already gone (404, GC
-    /// idempotence).
+    /// Delete exactly one cache entry. Returns `false` if it was already
+    /// gone (GC idempotence).
     pub async fn delete_by_id(&self, id: u64) -> Result<bool, Error> {
         let url = format!("{}/{id}", self.caches_url());
         let request = self.request(reqwest::Method::DELETE, &url);

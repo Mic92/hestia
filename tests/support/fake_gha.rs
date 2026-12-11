@@ -50,6 +50,9 @@ use hestia::gha::twirp::{
     TwirpClient,
 };
 
+/// Ref the Twirp API reads and writes: the fake always acts as a job on
+/// the default branch. Entries reach other refs via `set_entry_ref`.
+const MAIN_REF: &str = "refs/heads/main";
 const TWIRP_PATH: &str = "/twirp/github.actions.results.api.v1.CacheService";
 
 #[derive(Debug, Clone)]
@@ -131,7 +134,7 @@ impl Inner {
     fn find(&self, key: &str, version: &str) -> Option<&Entry> {
         self.entries
             .iter()
-            .find(|e| e.git_ref == "refs/heads/main" && e.key == key && e.version == version)
+            .find(|e| e.git_ref == MAIN_REF && e.key == key && e.version == version)
     }
 
     fn remove_where(&mut self, predicate: impl Fn(&Entry) -> bool) -> Vec<Entry> {
@@ -208,7 +211,7 @@ async fn twirp_create(State(state): State<AppState>, body: Bytes) -> Response {
     inner.entries.push(Entry {
         id,
         key: request.key,
-        git_ref: "refs/heads/main".to_string(),
+        git_ref: MAIN_REF.to_string(),
         version: request.version,
         finalized: false,
         size: 0,
@@ -226,7 +229,7 @@ async fn twirp_finalize(State(state): State<AppState>, body: Bytes) -> Response 
     };
     let mut inner = state.inner.lock().unwrap();
     let Some(position) = inner.entries.iter().position(|e| {
-        e.git_ref == "refs/heads/main"
+        e.git_ref == MAIN_REF
             && e.key == request.key
             && e.version == request.version
             && !e.finalized
@@ -274,7 +277,7 @@ async fn twirp_download_url(State(state): State<AppState>, body: Bytes) -> Respo
             .iter()
             .filter(|e| {
                 e.finalized
-                    && e.git_ref == "refs/heads/main"
+                    && e.git_ref == MAIN_REF
                     && e.version == request.version
                     && e.key.starts_with(prefix)
             })

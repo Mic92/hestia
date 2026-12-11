@@ -14,6 +14,7 @@ use std::time::Duration;
 use hestia::chunker::{flatten_tree, pack_cache_key};
 use hestia::gc::{GcPolicy, RepackOutput, SECS_PER_DAY, SECS_PER_HOUR, TIER_STABLE};
 use hestia::gha::Error as GhaError;
+use hestia::gha::rest::RestClient;
 use hestia::gha::savemutable::SaveMutable;
 use hestia::manifest::{FileSystemObject, Manifest, PackHash};
 use hestia::pipeline::MANIFEST_PREFIX;
@@ -38,6 +39,11 @@ async fn timed<T>(future: impl Future<Output = T>) -> T {
 
 fn client() -> reqwest::Client {
     reqwest::Client::new()
+}
+
+async fn cache_keys(rest: &RestClient, prefix: &str) -> Vec<String> {
+    let entries = rest.list_caches(prefix).await.unwrap();
+    entries.into_iter().map(|entry| entry.key).collect()
 }
 
 /// Chunk locations of one path in the manifest.
@@ -815,14 +821,7 @@ async fn gc_ignores_entries_on_other_refs() {
             T0,
         )
         .await;
-        let pr_keys: Vec<String> = fake
-            .rest(&http)
-            .list_caches("")
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|entry| entry.key)
-            .collect();
+        let pr_keys = cache_keys(&fake.rest(&http), "").await;
         assert!(!pr_keys.is_empty());
         for key in &pr_keys {
             fake.set_entry_ref(key, "refs/pull/12/merge");
@@ -843,16 +842,7 @@ async fn gc_ignores_entries_on_other_refs() {
         assert_eq!(report.manifests_deleted, 0);
 
         let pr_rest = fake.rest(&http).with_ref("refs/pull/12/merge");
-        let remaining = || async {
-            pr_rest
-                .list_caches("")
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|entry| entry.key)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(remaining().await, pr_keys);
+        assert_eq!(cache_keys(&pr_rest, "").await, pr_keys);
 
         // Now populate refs/heads/main with its own m3#1 and pack, commit a
         // second version, and run GC on main: main cleans up its own old
@@ -869,7 +859,7 @@ async fn gc_ignores_entries_on_other_refs() {
         fake.set_clock(t2);
         let report = main.gc(GcPolicy::default()).run(false, t2).await.unwrap();
         assert_eq!(report.manifests_deleted, 1);
-        assert_eq!(remaining().await, pr_keys);
+        assert_eq!(cache_keys(&pr_rest, "").await, pr_keys);
         main.assert_readable(&[&main_app]).await;
     })
     .await;
@@ -907,15 +897,10 @@ async fn cleanup_manifests_preserves_higher_versions_sharing_a_key_prefix() {
             .unwrap();
         assert_eq!(deleted, 9);
 
-        let surviving: Vec<String> = sim
-            .rest
-            .list_caches(&format!("{MANIFEST_PREFIX}#"))
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|entry| entry.key)
-            .collect();
-        assert_eq!(surviving, vec![format!("{MANIFEST_PREFIX}#10")]);
+        assert_eq!(
+            cache_keys(&sim.rest, &format!("{MANIFEST_PREFIX}#")).await,
+            [format!("{MANIFEST_PREFIX}#10")]
+        );
     })
     .await;
 }

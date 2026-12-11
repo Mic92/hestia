@@ -43,6 +43,8 @@ const TWIRP_PATH: &str = "/twirp/github.actions.results.api.v1.CacheService";
 const RUNTIME_TOKEN: &str = "mock-runtime-token";
 const GITHUB_TOKEN: &str = "mock-github-token";
 const REPO: &str = "mock/repo";
+/// The mock stores every entry on this one ref.
+const GIT_REF: &str = "refs/heads/main";
 
 #[derive(Parser)]
 #[command(about = "Local mock of the GitHub Actions cache backend")]
@@ -292,10 +294,16 @@ struct ListQuery {
     direction: Option<String>,
 }
 
+impl ListQuery {
+    fn matches_ref(&self) -> bool {
+        self.git_ref.as_deref().is_none_or(|r| r == GIT_REF)
+    }
+}
+
 fn rest_entry_json(entry: &Entry) -> serde_json::Value {
     json!({
         "id": entry.id,
-        "ref": "refs/heads/main",
+        "ref": GIT_REF,
         "key": entry.key,
         "version": entry.version,
         "last_accessed_at": format_timestamp(entry.last_accessed_at),
@@ -306,10 +314,7 @@ fn rest_entry_json(entry: &Entry) -> serde_json::Value {
 
 async fn rest_list(State(state): State<AppState>, Query(query): Query<ListQuery>) -> Response {
     let inner = state.inner.lock().unwrap();
-    let ref_matches = query
-        .git_ref
-        .as_deref()
-        .is_none_or(|r| r == "refs/heads/main");
+    let ref_matches = query.matches_ref();
     let mut matching: Vec<&Entry> = inner
         .entries
         .iter()
@@ -339,10 +344,7 @@ async fn rest_delete(State(state): State<AppState>, Query(query): Query<ListQuer
         )
             .into_response();
     }
-    let ref_matches = query
-        .git_ref
-        .as_deref()
-        .is_none_or(|r| r == "refs/heads/main");
+    let ref_matches = query.matches_ref();
     let mut inner = state.inner.lock().unwrap();
     let (removed, kept): (Vec<Entry>, Vec<Entry>) = inner
         .entries
@@ -388,7 +390,7 @@ fn env_exports(base_url: &str) -> String {
         ("GITHUB_API_URL", base_url),
         ("GITHUB_TOKEN", GITHUB_TOKEN),
         ("GITHUB_REPOSITORY", REPO),
-        ("GITHUB_REF", "refs/heads/main"),
+        ("GITHUB_REF", GIT_REF),
     ]
     .map(|(k, v)| format!("export {k}={v}"))
     .join("\n")
