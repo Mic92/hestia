@@ -773,10 +773,9 @@ async fn gc_never_deletes_packs_of_another_cache_version_namespace() {
 
         // Production GC two hours later (the salted entries are past
         // min_age). The salted pack is referenced only by the salted
-        // namespace's manifest, which production GC cannot read - it must
-        // not be judged a production orphan. Manifest `m#N` entries are
-        // not covered by this isolation: REST deletion is by key across
-        // versions.
+        // namespace's manifest, which production GC cannot read, so it must
+        // not be judged a production orphan. Manifest cleanup deletes by cache
+        // id after filtering by version, so the salted manifest survives too.
         let t1 = T0 + 2 * HOUR;
         fake.set_clock(t1);
         let report = sim.gc(GcPolicy::default()).run(false, t1).await.unwrap();
@@ -793,6 +792,130 @@ async fn gc_never_deletes_packs_of_another_cache_version_namespace() {
             "the salted namespace's pack must survive production GC"
         );
         sim.assert_readable(&[&prod_path]).await;
+        assert_eq!(salted.manifest().await, salted_manifest);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn gc_ignores_entries_on_other_refs() {
+    timed(async {
+        let fake = FakeGha::start().await;
+        let http = client();
+
+        // Populate a manifest and pack, then move them onto a PR ref so the
+        // default branch has no entries yet (issue #191).
+        let pr = SimCache::new(&fake, &http);
+        let app = SimPath::new("pr-app", 1, 60_000);
+        fake.set_clock(T0);
+        pr.push(
+            "12/merge",
+            std::slice::from_ref(&app),
+            std::slice::from_ref(&app),
+            T0,
+        )
+        .await;
+        let pr_keys: Vec<String> = fake
+            .rest(&http)
+            .list_caches("")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.key)
+            .collect();
+        assert!(!pr_keys.is_empty());
+        for key in &pr_keys {
+            fake.set_entry_ref(key, "refs/pull/12/merge");
+        }
+
+        // Main-branch GC is scoped to refs/heads/main: it sees no manifest and
+        // succeeds instead of tripping ManifestLookupInconsistent, and leaves
+        // the PR ref's packs and manifest untouched.
+        let main = SimCache {
+            http: http.clone(),
+            twirp: fake.twirp(&http),
+            rest: fake.rest(&http).with_ref("refs/heads/main"),
+        };
+        let t1 = T0 + 2 * HOUR;
+        fake.set_clock(t1);
+        let report = main.gc(GcPolicy::default()).run(false, t1).await.unwrap();
+        assert_eq!(report.orphans_deleted, 0);
+        assert_eq!(report.manifests_deleted, 0);
+
+        let pr_rest = fake.rest(&http).with_ref("refs/pull/12/merge");
+        let remaining = || async {
+            pr_rest
+                .list_caches("")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(remaining().await, pr_keys);
+
+        // Now populate refs/heads/main with its own m3#1 and pack, commit a
+        // second version, and run GC on main: main cleans up its own old
+        // manifest without touching the PR ref's same-key m3#1 or packs.
+        let main_app = SimPath::new("main-app", 2, 60_000);
+        main.push(
+            "main",
+            std::slice::from_ref(&main_app),
+            std::slice::from_ref(&main_app),
+            t1,
+        )
+        .await;
+        let t2 = t1 + 2 * HOUR;
+        fake.set_clock(t2);
+        let report = main.gc(GcPolicy::default()).run(false, t2).await.unwrap();
+        assert_eq!(report.manifests_deleted, 1);
+        assert_eq!(remaining().await, pr_keys);
+        main.assert_readable(&[&main_app]).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cleanup_manifests_preserves_higher_versions_sharing_a_key_prefix() {
+    timed(async {
+        let fake = FakeGha::start().await;
+        let http = client();
+        let sim = SimCache::new(&fake, &http);
+
+        // Commit 10 manifest versions so `m3#1` is a prefix of the live head
+        // `m3#10`. With delete-by-key, cleaning up `m3#1` would wipe `m3#10`.
+        let mut t = T0;
+        for i in 1..=10u64 {
+            t += 10;
+            fake.set_clock(t);
+            let app = SimPath::new(&format!("app-{i}"), i, 4_000);
+            sim.push(
+                "main",
+                std::slice::from_ref(&app),
+                std::slice::from_ref(&app),
+                t,
+            )
+            .await;
+        }
+
+        let t_gc = t + 2 * HOUR;
+        fake.set_clock(t_gc);
+        let deleted = sim
+            .gc(GcPolicy::default())
+            .cleanup_manifests(t_gc)
+            .await
+            .unwrap();
+        assert_eq!(deleted, 9);
+
+        let surviving: Vec<String> = sim
+            .rest
+            .list_caches(&format!("{MANIFEST_PREFIX}#"))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.key)
+            .collect();
+        assert_eq!(surviving, vec![format!("{MANIFEST_PREFIX}#10")]);
     })
     .await;
 }
@@ -1394,9 +1517,13 @@ async fn thirty_day_history_converges_to_live_set_storage() {
         );
 
         // --- Manifest version cleanup keeps the entry count bounded -------
-        let manifest_entries = sim.rest.list_caches("m#").await.unwrap();
+        let manifest_entries = sim
+            .rest
+            .list_caches(&format!("{MANIFEST_PREFIX}#"))
+            .await
+            .unwrap();
         assert!(
-            manifest_entries.len() <= 3,
+            !manifest_entries.is_empty() && manifest_entries.len() <= 3,
             "old manifest versions must be cleaned up, found {}: {:?}",
             manifest_entries.len(),
             manifest_entries.iter().map(|e| &e.key).collect::<Vec<_>>()
