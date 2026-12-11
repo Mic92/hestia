@@ -60,22 +60,31 @@ pub struct ServeArgs {
     #[arg(long)]
     pub system: Option<String>,
 
-    /// Skip paths signed by an upstream cache (see
-    /// --upstream-cache-key-name) instead of caching them.
+    /// Skip paths signed by an upstream cache instead of caching them.
     #[arg(long)]
     pub upstream_cache_filter: bool,
 
     /// Signing key names treated as upstream caches by
-    /// --upstream-cache-filter. Repeatable.
+    /// --upstream-cache-filter. Repeatable
+    /// [default: every key not passed as --local-key-name].
     #[arg(
         long = "upstream-cache-key-name",
         value_name = "KEY_NAME",
-        default_value = "cache.nixos.org-1",
         // Without the filter flag the names are discarded; rejecting the
         // combination beats silently ignoring an explicit configuration.
         requires = "upstream_cache_filter"
     )]
     pub upstream_cache_key_names: Vec<String>,
+
+    /// Signing key names of this runner's own builds, which
+    /// --upstream-cache-filter keeps caching when no
+    /// --upstream-cache-key-name is passed. Repeatable.
+    #[arg(
+        long = "local-key-name",
+        value_name = "KEY_NAME",
+        requires = "upstream_cache_filter"
+    )]
+    pub local_key_names: Vec<String>,
 
     /// Apply --upstream-cache-filter to registered derivation closures.
     /// Use `hestia prefetch` to retain bulk closure fetching.
@@ -217,7 +226,8 @@ mod tests {
         assert!(!args.filter_drv_closures);
         assert!(!args.no_closure);
         assert!(!args.read_only);
-        assert_eq!(args.upstream_cache_key_names, vec!["cache.nixos.org-1"]);
+        assert!(args.upstream_cache_key_names.is_empty());
+        assert!(args.local_key_names.is_empty());
         assert_eq!(
             args.db_path,
             PathBuf::from(crate::pathinfo::DEFAULT_DB_PATH)
