@@ -490,6 +490,10 @@ async function main() {
   saveState('daemonPid', String(daemonPid));
 }
 
-main().catch((error) => {
-  fail(error.stack || String(error));
-});
+if (require.main === module) {
+  main().catch((error) => {
+    fail(error.stack || String(error));
+  });
+}
+
+module.exports = { getInput, installBinary, fail };

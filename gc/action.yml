@@ -1,0 +1,53 @@
+name: hestia-gc
+description: >
+  Garbage collect a hestia GitHub Actions binary cache (repacks fragmented
+  packs, deletes expired entries, and touches aging packs).
+
+branding:
+  icon: trash-2
+  color: purple
+
+inputs:
+  binary:
+    description: >
+      Path to a pre-built hestia binary (e.g. the result of `nix build`).
+      Takes precedence over `version`.
+    required: false
+    default: ""
+  version:
+    description: >
+      Hestia release tag to download from GitHub releases, or "latest" to
+      auto-resolve the newest release. Verified against GitHub's build
+      provenance attestations before it runs.
+    required: false
+    default: "latest"
+  github-token:
+    description: >
+      Token for GitHub REST cache deletions (`actions: write`) and release
+      attestation verification.
+    required: false
+    default: ${{ github.token }}
+  dry-run:
+    description: Plan only; do not upload, repack, or delete anything.
+    required: false
+    default: "false"
+  grace:
+    description: Grace period in days before unreachable paths become garbage.
+    required: false
+    default: ""
+  push-ttl:
+    description: Paths pushed within this many days are kept even when unreachable.
+    required: false
+    default: ""
+  root-ttl:
+    description: Roots not updated for this many days are dropped.
+    required: false
+    default: ""
+  touch-age:
+    description: Packs not accessed for this many days get an LRU touch.
+    required: false
+    default: ""
+
+runs:
+  using: node24
+  main: main.js
