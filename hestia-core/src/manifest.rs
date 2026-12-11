@@ -293,7 +293,7 @@ impl<C> PathEntry<C> {
     }
 }
 
-/// A GC root: the set of paths one (branch, system) pair currently needs.
+/// A GC root: the set of paths one (branch, workflow, system) currently needs.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Root {
     #[serde(default)]
@@ -318,7 +318,7 @@ pub struct Manifest {
     pub chunks: BTreeMap<ChunkHash, ChunkLocation>,
     /// Packs keyed by hash, so dedup-by-hash is the natural merge operation.
     pub packs: BTreeMap<PackHash, PackInfo>,
-    /// Roots keyed by "branch-system", e.g. "main-x86_64-linux".
+    /// Roots keyed by "branch-workflow-system", e.g. "main-ci.yml-x86_64-linux".
     pub roots: BTreeMap<String, Root>,
 }
 

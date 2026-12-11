@@ -13,7 +13,7 @@
 //! 4. Pack new chunks, upload the pack (Twirp reserve → Azure PUT →
 //!    finalize; `already_exists` means an identical pack is already there).
 //! 5. Commit the manifest: new path entries, chunk locations, pack ref, and
-//!    the root for this branch+system = pushed ∪ accessed paths.
+//!    the root for this branch+workflow+system = pushed ∪ accessed paths.
 //!    SaveMutable handles write conflicts by re-merging.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -134,9 +134,24 @@ pub fn current_system() -> String {
     format!("{arch}-{os}")
 }
 
-/// Manifest root key for a branch + system pair, e.g. `main-x86_64-linux`.
-pub fn root_key(branch: &str, system: &str) -> String {
-    format!("{branch}-{system}")
+/// Manifest root key for a branch, workflow and system, e.g.
+/// `main-ci.yml-x86_64-linux`, or `main-x86_64-linux` without a workflow.
+/// A run replaces its key's root, so two workflows on one branch keep one each.
+pub fn root_key(branch: &str, workflow: Option<&str>, system: &str) -> String {
+    match workflow {
+        Some(workflow) => format!("{branch}-{workflow}-{system}"),
+        None => format!("{branch}-{system}"),
+    }
+}
+
+/// The workflow's file name in `$GITHUB_WORKFLOW_REF`, e.g. `ci.yml` in
+/// `octo/repo/.github/workflows/ci.yml@refs/heads/main`. Unlike
+/// `$GITHUB_WORKFLOW` (the display name), it is unique within a repository.
+pub fn workflow_of_ref(workflow_ref: &str) -> Option<&str> {
+    let path = workflow_ref
+        .split_once('@')
+        .map_or(workflow_ref, |(path, _)| path);
+    path.rsplit('/').next().filter(|name| !name.is_empty())
 }
 
 /// Current unix time in seconds.
@@ -218,7 +233,7 @@ pub struct PipelineContext {
     /// Apply the upstream filter to derivation closure members instead of
     /// keeping those closures self-contained.
     pub filter_drv_closures: bool,
-    /// Manifest root key, e.g. `main-x86_64-linux`.
+    /// Manifest root key, e.g. `main-ci.yml-x86_64-linux`.
     pub root_key: String,
     /// Workflow run id (`$GITHUB_RUN_ID`); see [`Root::merge`].
     pub run_id: Option<String>,
@@ -761,11 +776,28 @@ mod tests {
 
     #[test]
     fn root_key_layout() {
-        assert_eq!(root_key("main", "x86_64-linux"), "main-x86_64-linux");
         assert_eq!(
-            root_key("feature/foo", "aarch64-darwin"),
-            "feature/foo-aarch64-darwin"
+            root_key("main", Some("ci.yml"), "x86_64-linux"),
+            "main-ci.yml-x86_64-linux"
         );
+        assert_eq!(
+            root_key("feature/foo", Some("ci.yml"), "aarch64-darwin"),
+            "feature/foo-ci.yml-aarch64-darwin"
+        );
+        assert_eq!(root_key("main", None, "x86_64-linux"), "main-x86_64-linux");
+    }
+
+    #[test]
+    fn workflow_of_ref_takes_the_file_name() {
+        assert_eq!(
+            workflow_of_ref("octo/repo/.github/workflows/ci.yml@refs/heads/main"),
+            Some("ci.yml")
+        );
+        assert_eq!(
+            workflow_of_ref("octo/repo/.github/workflows/ci.yml@refs/pull/12/merge"),
+            Some("ci.yml")
+        );
+        assert_eq!(workflow_of_ref(""), None);
     }
 
     #[test]
