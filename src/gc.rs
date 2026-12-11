@@ -24,9 +24,8 @@
 //! either the old state or a state the next GC run converges from (orphaned
 //! uploads are cleaned by the orphan sweep once they are old enough).
 //!
-//! The REST client is scoped to the job's own git ref
-//! ([`RestClient::with_ref_from_env`]), so every listing and delete below
-//! addresses only this job's entries.
+//! Caches are per git ref. The REST client is scoped to `GITHUB_REF`, so
+//! every listing and delete below sees only this ref's entries.
 //!
 //! Deletion is deferred and double-guarded (design model-checked in
 //! `docs/gc.als`):

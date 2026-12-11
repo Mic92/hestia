@@ -542,7 +542,7 @@ async fn rest_delete(State(state): State<AppState>, Query(query): Query<ListQuer
             .into_response();
     }
     let mut inner = state.inner.lock().unwrap();
-    // GitHub's delete-by-key filter matches by prefix, not exact key.
+    // Like GitHub, match by prefix, not exact key.
     let removed = inner.remove_by_prefix(&query.key, query.git_ref.as_deref());
     if removed.is_empty() {
         return (
@@ -751,8 +751,8 @@ impl FakeGha {
         self.inner.lock().unwrap().deny_writes = true;
     }
 
-    /// Reassign every stored entry matching `key` to `git_ref` (simulates
-    /// entries written from another branch or pull request).
+    /// Move every entry with this key to `git_ref`, as if a job on that
+    /// ref had written it.
     pub fn set_entry_ref(&self, key: &str, git_ref: &str) {
         for entry in &mut self.inner.lock().unwrap().entries {
             if entry.key == key {

@@ -452,8 +452,7 @@ async fn rest_ref_scoping() {
     let http = reqwest::Client::new();
     let twirp = fake.twirp(&http);
 
-    // Put a PR-only key and a shared key on the PR ref, then create the same
-    // shared key plus a main-only key on refs/heads/main.
+    // `pack-shared` exists on both refs.
     store_entry(&twirp, &http, "pack-pr", b"pr").await;
     store_entry(&twirp, &http, "pack-shared", b"pr-copy").await;
     fake.set_entry_ref("pack-pr", "refs/pull/12/merge");
@@ -461,19 +460,17 @@ async fn rest_ref_scoping() {
     store_entry(&twirp, &http, "pack-shared", b"main-copy").await;
     store_entry(&twirp, &http, "pack-main", b"main").await;
 
-    // Unscoped client sees entries across all refs.
     let unscoped = fake.rest(&http);
     assert_eq!(unscoped.list_caches("pack-").await.unwrap().len(), 4);
 
-    // Ref-scoped client only lists and deletes entries on its ref.
     let main_rest = unscoped.clone().with_ref("refs/heads/main");
     let listed = main_rest.list_caches("pack-").await.unwrap();
     assert_eq!(listed.len(), 2);
 
-    // Deleting a PR-only key from main's client is a no-op.
+    // Another ref's key is out of reach.
     assert!(main_rest.delete_by_key("pack-pr").await.unwrap().is_empty());
 
-    // Deleting a shared key removes only main's copy, leaving the PR copy.
+    // Only main's copy of the shared key goes.
     let deleted = main_rest.delete_by_key("pack-shared").await.unwrap();
     assert_eq!(deleted.len(), 1);
     let pr_rest = unscoped.clone().with_ref("refs/pull/12/merge");
@@ -494,9 +491,8 @@ async fn rest_delete_by_id_is_exact() {
     let listed = rest.list_caches("m#").await.unwrap();
     let v1 = listed.iter().find(|entry| entry.key == "m#1").unwrap();
 
-    // Deleting m#1 by id removes only m#1 and leaves m#10 intact.
     assert!(rest.delete_by_id(v1.id).await.unwrap());
-    // Deleting the same id again is idempotent (404 -> false).
+    // Already gone: 404 reads as `false`.
     assert!(!rest.delete_by_id(v1.id).await.unwrap());
 
     let remaining = rest.list_caches("m#").await.unwrap();

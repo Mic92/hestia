@@ -779,9 +779,9 @@ async fn gc_never_deletes_packs_of_another_cache_version_namespace() {
 
         // Production GC two hours later (the salted entries are past
         // min_age). The salted pack is referenced only by the salted
-        // namespace's manifest, which production GC cannot read, so it must
-        // not be judged a production orphan. Manifest cleanup deletes by cache
-        // id after filtering by version, so the salted manifest survives too.
+        // namespace's manifest, which production GC cannot read - it must
+        // not be judged a production orphan. Nor may manifest cleanup touch
+        // the salted `m#N` entries.
         let t1 = T0 + 2 * HOUR;
         fake.set_clock(t1);
         let report = sim.gc(GcPolicy::default()).run(false, t1).await.unwrap();
@@ -809,8 +809,7 @@ async fn gc_ignores_entries_on_other_refs() {
         let fake = FakeGha::start().await;
         let http = client();
 
-        // Populate a manifest and pack, then move them onto a PR ref so the
-        // default branch has no entries yet (issue #191).
+        // Only a PR ref has a manifest and pack (issue #191).
         let pr = SimCache::new(&fake, &http);
         let app = SimPath::new("pr-app", 1, 60_000);
         fake.set_clock(T0);
@@ -827,9 +826,8 @@ async fn gc_ignores_entries_on_other_refs() {
             fake.set_entry_ref(key, "refs/pull/12/merge");
         }
 
-        // Main-branch GC is scoped to refs/heads/main: it sees no manifest and
-        // succeeds instead of tripping ManifestLookupInconsistent, and leaves
-        // the PR ref's packs and manifest untouched.
+        // GC on main sees no manifest. It must neither trip
+        // ManifestLookupInconsistent nor sweep the PR's entries as orphans.
         let main = SimCache {
             http: http.clone(),
             twirp: fake.twirp(&http),
@@ -844,9 +842,8 @@ async fn gc_ignores_entries_on_other_refs() {
         let pr_rest = fake.rest(&http).with_ref("refs/pull/12/merge");
         assert_eq!(cache_keys(&pr_rest, "").await, pr_keys);
 
-        // Now populate refs/heads/main with its own m3#1 and pack, commit a
-        // second version, and run GC on main: main cleans up its own old
-        // manifest without touching the PR ref's same-key m3#1 or packs.
+        // Once main has its own manifest, cleaning up its old version must
+        // not take the PR's same-key `m#1` with it.
         let main_app = SimPath::new("main-app", 2, 60_000);
         main.push(
             "main",
@@ -872,8 +869,7 @@ async fn cleanup_manifests_preserves_higher_versions_sharing_a_key_prefix() {
         let http = client();
         let sim = SimCache::new(&fake, &http);
 
-        // Commit 10 manifest versions so `m3#1` is a prefix of the live head
-        // `m3#10`. With delete-by-key, cleaning up `m3#1` would wipe `m3#10`.
+        // Ten versions make `m#1` a key prefix of the live head `m#10`.
         let mut t = T0;
         for i in 1..=10u64 {
             t += 10;
