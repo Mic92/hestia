@@ -87,7 +87,7 @@ async fn busy_then_ok(
     method: axum::http::Method,
 ) -> impl IntoResponse {
     if remaining
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
         .is_ok()
     {
         return (StatusCode::SERVICE_UNAVAILABLE, b"ServerBusy".to_vec());
