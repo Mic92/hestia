@@ -1039,7 +1039,7 @@ fn export_frame(store_dir: &StoreDir, entry: &PathEntry, nar: &[u8]) -> Vec<u8> 
     }
     export_str(
         &mut out,
-        &entry.deriver.as_ref().map(&full_path).unwrap_or_default(),
+        &entry.deriver.as_ref().map(full_path).unwrap_or_default(),
     );
     // Legacy signature slot, always empty.
     export_u64(&mut out, 0);
