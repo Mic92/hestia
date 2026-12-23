@@ -40,10 +40,8 @@ harmonia-file-core = { git = "https://github.com/nix-community/harmonia", rev = 
 harmonia-file-nar = { git = "https://github.com/nix-community/harmonia", rev = "4d0dcdf60912145cd294d9fab30f662ca016a1db" }
 harmonia-store-db = { git = "https://github.com/nix-community/harmonia", rev = "4d0dcdf60912145cd294d9fab30f662ca016a1db" }
 harmonia-store-path = { git = "https://github.com/nix-community/harmonia", rev = "4d0dcdf60912145cd294d9fab30f662ca016a1db" }
-harmonia-store-path-info = { git = "https://github.com/nix-community/harmonia", rev = "4d0dcdf60912145cd294d9fab30f662ca016a1db" }
 harmonia-utils-hash = { git = "https://github.com/nix-community/harmonia", rev = "4d0dcdf60912145cd294d9fab30f662ca016a1db" }
 harmonia-utils-io = { git = "https://github.com/nix-community/harmonia", rev = "4d0dcdf60912145cd294d9fab30f662ca016a1db" }
-harmonia-utils-signature = { git = "https://github.com/nix-community/harmonia", rev = "4d0dcdf60912145cd294d9fab30f662ca016a1db" }
 
 [dev-dependencies]
 proptest = "1"
