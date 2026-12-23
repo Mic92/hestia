@@ -9,7 +9,8 @@ mod support;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use hestia::manifest::PathHash;
 use hestia::pathinfo::StoreDatabase;
@@ -569,6 +570,95 @@ async fn identical_content_across_paths_shares_chunks() {
     let (_, manifest) = committed_manifest(&fake, &http).await.unwrap();
     assert_eq!(manifest.paths.len(), 2);
     assert_all_chunks_locatable(&manifest);
+}
+
+#[tokio::test]
+async fn path_failing_verification_does_not_take_shared_chunks_along() {
+    // Paths with the same blob are in flight together, and the ones altered
+    // on disk fail verification. The good path must not rely on chunks that
+    // only a failing path would have brought.
+    let Some(store) = ScratchStore::create() else {
+        return;
+    };
+    let good = store.add_fixture("shared-good", 41);
+    let bad: Vec<_> = (0..8)
+        .map(|i| {
+            let name = format!("shared-bad-{i}");
+            let path = store.add_fixture(&name, 41);
+            // `link` sorts after `blob`: the blob is chunked by the time
+            // the path turns out to be wrong.
+            let chmod = std::process::Command::new("chmod")
+                .arg("u+w")
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(chmod.success());
+            std::fs::remove_file(path.join("link")).unwrap();
+            std::os::unix::fs::symlink("altered", path.join("link")).unwrap();
+            path
+        })
+        .collect();
+
+    let fake = FakeGha::start().await;
+    let http = reqwest::Client::new();
+    let ctx = context(&fake, &http, store.database());
+    let mut paths: Vec<&Path> = bad.iter().map(|path| path.as_path()).collect();
+    paths.push(&good);
+    let stats = ctx
+        .run(to_path_set(&paths), BTreeSet::new(), now_unix())
+        .await
+        .unwrap();
+
+    assert_eq!(stats.failed_verification, bad.len());
+    assert_eq!(stats.pushed, 1);
+    let (_, manifest) = committed_manifest(&fake, &http).await.unwrap();
+    assert!(manifest.paths.contains_key(&path_hash_of(&good)));
+    assert_all_chunks_locatable(&manifest);
+}
+
+#[tokio::test]
+async fn chunking_a_large_file_does_not_hold_up_other_tasks() {
+    let Some(store) = ScratchStore::create() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("large");
+    std::fs::write(&file, support::sim::test_data(64 << 20, 47)).unwrap();
+    let path = store.add_path(&file);
+
+    let fake = FakeGha::start().await;
+    let http = reqwest::Client::new();
+    let mut ctx = context(&fake, &http, store.database());
+    // The fake does not take larger uploads.
+    ctx.pack_target_size = 1 << 20;
+    // Stands in for the substituter, on the thread that runs the pipeline.
+    let running = Arc::new(AtomicBool::new(true));
+    let ticker = tokio::spawn({
+        let running = running.clone();
+        async move {
+            let mut longest = Duration::ZERO;
+            while running.load(Ordering::Relaxed) {
+                let started = Instant::now();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                longest = longest.max(started.elapsed());
+            }
+            longest
+        }
+    });
+    let started = Instant::now();
+    let stats = ctx
+        .run(to_path_set(&[&path]), BTreeSet::new(), now_unix())
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    running.store(false, Ordering::Relaxed);
+    let longest = ticker.await.unwrap();
+
+    assert_eq!(stats.pushed, 1);
+    assert!(
+        longest < elapsed / 4,
+        "blocked for {longest:?} of {elapsed:?}"
+    );
 }
 
 #[tokio::test]
