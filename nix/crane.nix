@@ -84,7 +84,7 @@ in
     commonArgs
     // {
       inherit cargoArtifacts;
-      cargoClippyExtraArgs = "--all-targets -- --deny warnings";
+      cargoClippyExtraArgs = "--workspace --all-targets -- --deny warnings";
     }
   );
 
@@ -126,6 +126,7 @@ in
     commonArgs
     // {
       inherit cargoArtifacts;
+      cargoTestExtraArgs = "--workspace";
       # The integration tests drive real nix tooling (scratch stores,
       # signing, nix copy, nix-eval-jobs) inside the sandbox.
       nativeBuildInputs = [
