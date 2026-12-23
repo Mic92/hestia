@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::chunker::{self, PackBuilder, compress_path};
+use crate::chunker::{self, PackBuilder, ReadBudget, compress_path};
 use crate::gha::Error as GhaError;
 use crate::gha::blob;
 use crate::gha::savemutable::SaveMutable;
@@ -75,12 +75,12 @@ fn open_file_limit() -> u64 {
     }
 }
 
-/// Upper bound on the summed NAR size of paths chunked and verified
-/// concurrently. The path-count cap alone does not bound memory: a few
-/// multi-hundred-MiB paths in flight at once would stack their buffers.
-/// Large paths serialize against this budget instead; small paths are
-/// unaffected.
+/// Upper bound on the summed NAR size of the paths between chunking and
+/// packing, whose compressed chunks wait in memory.
 const CHUNK_INFLIGHT_NAR_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Segments of 16 MiB that may be in memory uncompressed.
+const CHUNK_INFLIGHT_SEGMENTS: usize = 8;
 
 /// Semaphore permits for one path from chunking to packing: its NAR size,
 /// clamped so a path larger than the whole budget still runs (alone).
@@ -472,11 +472,13 @@ impl PipelineContext {
             let inflight = Arc::new(tokio::sync::Semaphore::new(
                 CHUNK_INFLIGHT_NAR_BYTES as usize,
             ));
+            let budget = ReadBudget::new(CHUNK_INFLIGHT_SEGMENTS);
             // Dropped with this future, which stops the paths in flight.
             let (_running, stopped) = tokio::sync::watch::channel(());
             let mut verified = futures_util::stream::iter(to_push)
                 .map(|(path, info)| {
                     let inflight = inflight.clone();
+                    let budget = budget.clone();
                     let stored = stored.clone();
                     let mut stopped = stopped.clone();
                     let work = async move {
@@ -493,7 +495,7 @@ impl PipelineContext {
                             let stored = stored.lock().expect("stored chunks lock poisoned");
                             stored.contains(hash)
                         };
-                        let compressed = match compress_path(&path, &refs, skip).await {
+                        let compressed = match compress_path(&path, &refs, budget, skip).await {
                             Ok(compressed) => compressed,
                             Err(err) => {
                                 eprintln!("hestia: NOT uploading {path}: chunking failed: {err}");
