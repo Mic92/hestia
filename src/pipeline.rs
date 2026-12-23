@@ -49,9 +49,40 @@ pub const PACK_TARGET_SIZE: u64 = 64 * 1024 * 1024;
 /// How many packs upload concurrently during a drain.
 const UPLOAD_CONCURRENCY: usize = 4;
 
-/// Upper bound on paths chunked and NAR-verified concurrently; the actual
-/// width is capped at the CPU count.
+/// Upper bound on paths chunked and NAR-verified concurrently; see
+/// [`chunk_concurrency`] for the actual width.
 const CHUNK_CONCURRENCY: usize = 32;
+
+/// Open files to allow for each path being chunked: harmonia's dumper opens
+/// large files when it lists them, 25 at a time.
+const OPEN_FILES_PER_PATH: u64 = 32;
+
+/// Open files left to everything else: hook and substituter connections,
+/// uploads, the store database.
+const OPEN_FILES_RESERVED: u64 = 96;
+
+/// How many paths to chunk at once. macOS allows a process 256 open files by
+/// default, which paths with many large files would exceed on machines with
+/// many cores.
+fn chunk_concurrency(cpus: usize, open_files: u64) -> usize {
+    let by_files = open_files.saturating_sub(OPEN_FILES_RESERVED) / OPEN_FILES_PER_PATH;
+    cpus.min(CHUNK_CONCURRENCY)
+        .min(usize::try_from(by_files).unwrap_or(usize::MAX))
+        .max(1)
+}
+
+/// The soft limit on open files of this process.
+fn open_file_limit() -> u64 {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit only writes to the struct it is given.
+    match unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } {
+        0 => limit.rlim_cur,
+        _ => u64::MAX,
+    }
+}
 
 /// Upper bound on the summed NAR size of the paths between chunking and
 /// packing. Their compressed chunks wait in memory for the verification, and
@@ -429,10 +460,8 @@ impl PipelineContext {
         // concurrently, then dedup and pack them) and upload. The CPU-heavy
         // steps run across cores; the dedup and packing glue is serial but
         // cheap.
-        let concurrency = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(CHUNK_CONCURRENCY);
+        let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let concurrency = chunk_concurrency(cpus, open_file_limit());
         let (pack_tx, pack_rx) = tokio::sync::mpsc::channel::<chunker::Pack>(2);
 
         let prepare = async {
@@ -777,6 +806,17 @@ mod tests {
         // A path bigger than the whole budget must still get permits it can
         // actually acquire (it runs alone).
         assert_eq!(u64::from(chunk_permits(u64::MAX)), CHUNK_INFLIGHT_NAR_BYTES);
+    }
+
+    #[test]
+    fn chunk_concurrency_fits_the_open_file_limit() {
+        // Plenty of files: the CPUs decide, up to the cap.
+        assert_eq!(chunk_concurrency(4, 1024), 4);
+        assert_eq!(chunk_concurrency(128, u64::MAX), CHUNK_CONCURRENCY);
+        // The macOS default.
+        assert_eq!(chunk_concurrency(3, 256), 3);
+        assert_eq!(chunk_concurrency(16, 256), 5);
+        assert_eq!(chunk_concurrency(16, 10), 1);
     }
 
     #[test]
