@@ -8,8 +8,9 @@
 //!    cache filter is enabled; derivation closures bypass it unless
 //!    explicitly configured otherwise), paths already in the manifest
 //!    (those get their `last_pushed` clock bumped instead).
-//! 3. Chunk each new path (FastCDC over NAR events) and verify the chunked
-//!    representation reproduces the NAR hash recorded by Nix.
+//! 3. Chunk each new path (FastCDC over NAR events), compress the chunks
+//!    the cache does not have, and verify the chunked representation
+//!    reproduces the NAR hash recorded by Nix.
 //! 4. Pack new chunks, upload the pack (Twirp reserve → Azure PUT →
 //!    finalize; `already_exists` means an identical pack is already there).
 //! 5. Commit the manifest: new path entries, chunk locations, pack ref, and
@@ -21,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::chunker::{self, PackBuilder, chunk_path, compress_chunks};
+use crate::chunker::{self, PackBuilder, compress_path};
 use crate::gha::Error as GhaError;
 use crate::gha::blob;
 use crate::gha::savemutable::SaveMutable;
@@ -59,7 +60,7 @@ const CHUNK_CONCURRENCY: usize = 32;
 /// unaffected.
 const CHUNK_INFLIGHT_NAR_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// Semaphore permits for one path's chunk-and-verify stage: its NAR size,
+/// Semaphore permits for one path from chunking to packing: its NAR size,
 /// clamped so a path larger than the whole budget still runs (alone).
 fn chunk_permits(nar_size: u64) -> u32 {
     nar_size.clamp(1, CHUNK_INFLIGHT_NAR_BYTES) as u32
@@ -268,11 +269,13 @@ struct PreparedPath {
 /// A path that chunked and passed NAR verification.
 struct ReadyPath {
     info: PathInfo,
-    chunked: chunker::ChunkedPath,
+    compressed: chunker::ChunkedPath<chunker::CompressedChunk>,
     elapsed: std::time::Duration,
+    /// Covers the frames until they are in a pack.
+    permit: tokio::sync::OwnedSemaphorePermit,
 }
 
-/// Result of the concurrent chunk-and-verify stage for one path.
+/// Result of the concurrent chunk, compress and verify stage for one path.
 enum Verified {
     // Boxed: far larger than the failure variants.
     Ready(Box<ReadyPath>),
@@ -417,16 +420,15 @@ impl PipelineContext {
 
         stats.load_ms = load_started.elapsed().as_millis() as u64;
 
-        // Three stages joined below, each feeding the next over a bounded
-        // channel: prepare (chunk + verify concurrently, then dedup),
-        // pack (compress concurrently, then seal packs), upload. The
-        // CPU-heavy chunk/verify and compress steps run across cores; the
-        // dedup and packing glue is serial but cheap.
+        // Two stages joined below, the first feeding the second over a
+        // bounded channel: prepare (chunk, compress and verify paths
+        // concurrently, then dedup and pack them) and upload. The CPU-heavy
+        // steps run across cores; the dedup and packing glue is serial but
+        // cheap.
         let concurrency = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
             .min(CHUNK_CONCURRENCY);
-        let (chunks_tx, chunks_rx) = tokio::sync::mpsc::channel::<Vec<chunker::Chunk>>(concurrency);
         let (pack_tx, pack_rx) = tokio::sync::mpsc::channel::<chunker::Pack>(2);
 
         let prepare = async {
@@ -434,13 +436,21 @@ impl PipelineContext {
             // Summed as a Duration, converted once: per-path as_millis()
             // truncation would underreport drains of many small paths.
             let mut chunk_time = std::time::Duration::ZERO;
+            let mut pack_time = std::time::Duration::ZERO;
+            let mut builder = PackBuilder::new();
             let mut failed_chunking = 0usize;
             let mut failed_verification = 0usize;
-            // Chunks already emitted for this batch (cross-path dedup).
-            let mut batch_chunks: BTreeSet<crate::manifest::ChunkHash> = BTreeSet::new();
+            // Chunks in the manifest or in a pack of this drain. Tasks use it
+            // to skip compression, and only chunks of verified paths may
+            // enter: a path that skipped the chunk of another one, which
+            // then fails, would be committed without it. Paths in flight
+            // together may therefore compress the same chunk; packing keeps
+            // the first.
+            let stored: Arc<Mutex<BTreeSet<crate::manifest::ChunkHash>>> =
+                Arc::new(Mutex::new(current.chunks.keys().copied().collect()));
 
-            // Per-path work is single-threaded, so running several at once
-            // is what fills the cores. Chunking or verification failures are
+            // Walking and hashing a path is single-threaded, so running
+            // several at once is what fills the cores. Chunking or verification failures are
             // skipped, not propagated: a pipeline error would re-buffer the
             // whole batch, and a deterministic failure would then keep every
             // later drain (including the shutdown drain) from caching
@@ -448,12 +458,16 @@ impl PipelineContext {
             let inflight = Arc::new(tokio::sync::Semaphore::new(
                 CHUNK_INFLIGHT_NAR_BYTES as usize,
             ));
+            // Dropped with this future, which stops the paths in flight.
+            let (_running, stopped) = tokio::sync::watch::channel(());
             let mut verified = futures_util::stream::iter(to_push)
                 .map(|(path, info)| {
                     let inflight = inflight.clone();
-                    tokio::spawn(async move {
-                        let _permit = inflight
-                            .acquire_many(chunk_permits(info.nar_size))
+                    let stored = stored.clone();
+                    let mut stopped = stopped.clone();
+                    let work = async move {
+                        let permit = inflight
+                            .acquire_many_owned(chunk_permits(info.nar_size))
                             .await
                             .expect("in-flight NAR byte semaphore is never closed");
                         let started = std::time::Instant::now();
@@ -461,8 +475,12 @@ impl PipelineContext {
                         // (so chunks stay stable across dependency-hash
                         // changes) and the read-side restore.
                         let refs = RefTable::new(&info.references);
-                        let chunked = match chunk_path(&path, &refs).await {
-                            Ok(chunked) => chunked,
+                        let skip = |hash: &_| {
+                            let stored = stored.lock().expect("stored chunks lock poisoned");
+                            stored.contains(hash)
+                        };
+                        let compressed = match compress_path(&path, &refs, skip).await {
+                            Ok(compressed) => compressed,
                             Err(err) => {
                                 eprintln!("hestia: NOT uploading {path}: chunking failed: {err}");
                                 return Verified::ChunkFailed;
@@ -471,7 +489,7 @@ impl PipelineContext {
                         // Integrity gate: the chunked representation must
                         // reproduce the NAR hash Nix recorded. A mismatch
                         // means hestia would serve corrupt data; never upload.
-                        let (nar_hash, nar_size) = (chunked.nar_hash, chunked.nar_size);
+                        let (nar_hash, nar_size) = (compressed.nar_hash, compressed.nar_size);
                         if nar_hash != info.nar_hash || nar_size != info.nar_size {
                             eprintln!(
                                 "hestia: NOT uploading {path}: chunked NAR hash {nar_hash} (size \
@@ -483,14 +501,27 @@ impl PipelineContext {
                         }
                         Verified::Ready(Box::new(ReadyPath {
                             info,
-                            chunked,
+                            compressed,
                             elapsed: started.elapsed(),
+                            permit,
                         }))
+                    };
+                    // Hashing a large file does not yield. On a worker thread
+                    // that would hold up the substituter.
+                    let runtime = tokio::runtime::Handle::current();
+                    tokio::task::spawn_blocking(move || {
+                        runtime.block_on(async {
+                            tokio::select! {
+                                verified = work => verified,
+                                // Nobody is left to read this.
+                                _ = stopped.changed() => Verified::ChunkFailed,
+                            }
+                        })
                     })
                 })
                 .buffer_unordered(concurrency);
 
-            while let Some(joined) = verified.next().await {
+            'paths: while let Some(joined) = verified.next().await {
                 let ready = match joined.expect("chunk task panicked") {
                     Verified::Ready(ready) => ready,
                     Verified::ChunkFailed => {
@@ -504,18 +535,11 @@ impl PipelineContext {
                 };
                 let ReadyPath {
                     info,
-                    chunked,
+                    compressed,
                     elapsed,
+                    permit,
                 } = *ready;
                 chunk_time += elapsed;
-
-                let new_chunks: Vec<chunker::Chunk> = chunked
-                    .chunks
-                    .into_iter()
-                    .filter(|chunk| {
-                        !current.chunks.contains_key(&chunk.hash) && batch_chunks.insert(chunk.hash)
-                    })
-                    .collect();
 
                 prepared.push(PreparedPath {
                     hash: info.path_hash(),
@@ -526,43 +550,25 @@ impl PipelineContext {
                         // metadata from the builder's.
                         references: info.references,
                         store_path: info.store_path,
-                        nar_hash: chunked.nar_hash,
-                        nar_size: chunked.nar_size,
+                        nar_hash: compressed.nar_hash,
+                        nar_size: compressed.nar_size,
                         ca: info.ca,
                         deriver: info.deriver,
-                        tree: chunked.tree,
+                        tree: compressed.tree,
                         last_reachable: 0,
                         last_pushed: now,
                     },
                 });
 
-                if !new_chunks.is_empty() && chunks_tx.send(new_chunks).await.is_err() {
-                    // Packer gone: it failed, and try_join below reports its
-                    // error; stop producing.
-                    break;
-                }
-            }
-            drop(chunks_tx);
-            Ok::<_, Error>((prepared, chunk_time, failed_chunking, failed_verification))
-        };
-
-        let pack = async {
-            let mut pack_time = std::time::Duration::ZERO;
-            let mut builder = PackBuilder::new();
-            // Compress paths' new-chunk sets concurrently; frames arrive out
-            // of order, which is fine -- packs are content-addressed.
-            let chunk_stream = futures_util::stream::unfold(chunks_rx, |mut rx| async move {
-                rx.recv().await.map(|chunks| (chunks, rx))
-            });
-            let compressed = chunk_stream
-                .map(|new_chunks| tokio::task::spawn_blocking(move || compress_chunks(new_chunks)))
-                .buffer_unordered(concurrency);
-            tokio::pin!(compressed);
-
-            'pack: while let Some(joined) = compressed.next().await {
-                let frames = joined.expect("compression task panicked")?;
                 let mut pack_started = std::time::Instant::now();
-                for frame in frames {
+                for frame in compressed.chunks {
+                    if !stored
+                        .lock()
+                        .expect("stored chunks lock poisoned")
+                        .insert(frame.hash)
+                    {
+                        continue;
+                    }
                     builder.add_compressed(frame.hash, &frame.frame, frame.uncompressed_size);
                     if builder.compressed_size() >= self.pack_target_size {
                         let sealed = std::mem::take(&mut builder).finish();
@@ -571,19 +577,28 @@ impl PipelineContext {
                         // not be booked as packing time.
                         pack_time += pack_started.elapsed();
                         if pack_tx.send(sealed).await.is_err() {
-                            break 'pack;
+                            // Uploader gone: it failed, and try_join below
+                            // reports its error; stop producing.
+                            break 'paths;
                         }
                         pack_started = std::time::Instant::now();
                     }
                 }
                 pack_time += pack_started.elapsed();
+                drop(permit);
             }
             if !builder.is_empty() {
                 let _ = pack_tx.send(builder.finish()).await;
             }
-            // pack_tx drops here, ending the uploader's stream.
+            // Ends the uploader's stream.
             drop(pack_tx);
-            Ok::<_, Error>(pack_time)
+            Ok::<_, Error>((
+                prepared,
+                chunk_time,
+                pack_time,
+                failed_chunking,
+                failed_verification,
+            ))
         };
 
         let upload_started = std::time::Instant::now();
@@ -607,8 +622,8 @@ impl PipelineContext {
                 .await
         };
 
-        let ((prepared, chunk_time, failed_chunking, failed_verification), pack_time, uploads) =
-            tokio::try_join!(prepare, pack, consumer)?;
+        let ((prepared, chunk_time, pack_time, failed_chunking, failed_verification), uploads) =
+            tokio::try_join!(prepare, consumer)?;
         stats.failed_chunking += failed_chunking;
         stats.failed_verification += failed_verification;
         stats.chunk_ms = chunk_time.as_millis() as u64;

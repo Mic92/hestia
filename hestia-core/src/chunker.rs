@@ -275,49 +275,61 @@ pub struct CompressedChunk {
     pub uncompressed_size: u32,
 }
 
-/// Chunks per worker below which parallel compression is not worth the
-/// thread-spawn cost. The pipeline already compresses many paths at once,
-/// so only a path large enough to fill several workers (e.g. a big binary,
-/// which is where a closure's bytes concentrate) spreads over cores.
-const CHUNKS_PER_COMPRESS_WORKER: usize = 64;
+/// Uncompressed bytes handed to a compression job at once: enough to make
+/// the task switch negligible, small enough to spread a big file over cores.
+const COMPRESS_BATCH_SIZE: usize = 4 * 1024 * 1024;
 
-/// Compress a path's chunks, preserving order.
-///
-/// Small paths stay single-threaded because the pipeline already compresses
-/// many paths concurrently. Large paths span cores since inter-path
-/// concurrency alone cannot split them. Blocking: call via `spawn_blocking`
-/// from async code.
-pub fn compress_chunks(chunks: Vec<Chunk>) -> Result<Vec<CompressedChunk>, Error> {
-    let compress_one = |chunk: &Chunk| -> Result<CompressedChunk, Error> {
-        Ok(CompressedChunk {
-            hash: chunk.hash,
-            frame: zstd::encode_all(chunk.data.as_ref(), ZSTD_LEVEL)?,
-            uncompressed_size: chunk.data.len() as u32,
+/// Compress chunks in order. Blocking: call via `spawn_blocking`.
+fn compress_chunks(chunks: Vec<Chunk>) -> Result<Vec<CompressedChunk>, Error> {
+    chunks
+        .into_iter()
+        .map(|chunk| {
+            Ok(CompressedChunk {
+                hash: chunk.hash,
+                frame: zstd::encode_all(chunk.data.as_ref(), ZSTD_LEVEL)?,
+                uncompressed_size: chunk.data.len() as u32,
+            })
         })
-    };
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(chunks.len() / CHUNKS_PER_COMPRESS_WORKER);
-    if workers <= 1 {
-        return chunks.iter().map(compress_one).collect();
-    }
-    // Static partitioning balances well: CDC keeps chunk sizes near the
-    // average, so equal-count slices carry roughly equal work.
-    let per_worker = chunks.len().div_ceil(workers);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = chunks
-            .chunks(per_worker)
-            .map(|slice| scope.spawn(move || slice.iter().map(compress_one).collect()))
-            .collect();
-        let mut out = Vec::with_capacity(chunks.len());
-        for handle in handles {
-            let frames: Result<Vec<CompressedChunk>, Error> =
-                handle.join().expect("compression worker panicked");
-            out.extend(frames?);
+        .collect()
+}
+
+type CompressJob = tokio::task::JoinHandle<Result<Vec<CompressedChunk>, Error>>;
+
+/// Compresses chunks on the blocking pool while the walk goes on.
+#[derive(Default)]
+struct Compressor {
+    batch: Vec<Chunk>,
+    batch_size: usize,
+    jobs: Vec<CompressJob>,
+}
+
+impl Compressor {
+    fn push(&mut self, chunk: Chunk) {
+        self.batch_size += chunk.data.len();
+        self.batch.push(chunk);
+        if self.batch_size >= COMPRESS_BATCH_SIZE {
+            self.flush();
         }
-        Ok(out)
-    })
+    }
+
+    fn flush(&mut self) {
+        if !self.batch.is_empty() {
+            let batch = std::mem::take(&mut self.batch);
+            self.batch_size = 0;
+            self.jobs
+                .push(tokio::task::spawn_blocking(move || compress_chunks(batch)));
+        }
+    }
+
+    /// All frames, in the order the chunks were pushed.
+    async fn finish(mut self) -> Result<Vec<CompressedChunk>, Error> {
+        self.flush();
+        let mut frames = Vec::new();
+        for job in self.jobs {
+            frames.extend(job.await.map_err(std::io::Error::from)??);
+        }
+        Ok(frames)
+    }
 }
 
 /// A finished pack blob ready for upload.
@@ -388,13 +400,13 @@ pub type TreeNode = FileSystemObject<ChunkList, Box<FileTree<ChunkList>>>;
 
 /// Result of walking and chunking one store path.
 #[derive(Debug)]
-pub struct ChunkedPath {
+pub struct ChunkedPath<C = Chunk> {
     /// File tree with per-file chunk lists (goes into `PathEntry::tree`).
     pub tree: FileTree<ChunkList>,
     /// Unique chunks in first-seen order, which is `(file path, file offset)`
     /// order because the NAR walk visits files in sorted order and chunks
     /// each file front to back. This is the order chunks should enter packs.
-    pub chunks: Vec<Chunk>,
+    pub chunks: Vec<C>,
     /// SHA-256 and size of the NAR that `tree` and `chunks` describe, see
     /// [`NarHasher`].
     pub nar_hash: Hash32,
@@ -658,11 +670,54 @@ pub async fn chunk_path_with(
     refs: &RefTable,
     params: ChunkParams,
 ) -> Result<ChunkedPath, Error> {
-    let root: PathBuf = path.into();
+    let mut chunks = Vec::new();
+    let (tree, (nar_hash, nar_size)) =
+        walk_chunks(path.into(), refs, params, |chunk| chunks.push(chunk)).await?;
+    Ok(ChunkedPath {
+        tree,
+        chunks,
+        nar_hash,
+        nar_size,
+    })
+}
+
+/// [`chunk_path`], compressing chunks as they are found instead of keeping
+/// their data.
+///
+/// Chunks for which `skip` returns true are left out of the result. They
+/// still count for the tree and the NAR hash.
+pub async fn compress_path(
+    path: impl Into<PathBuf>,
+    refs: &RefTable,
+    skip: impl Fn(&ChunkHash) -> bool,
+) -> Result<ChunkedPath<CompressedChunk>, Error> {
+    let mut compressor = Compressor::default();
+    let (tree, (nar_hash, nar_size)) =
+        walk_chunks(path.into(), refs, ChunkParams::default(), |chunk| {
+            if !skip(&chunk.hash) {
+                compressor.push(chunk);
+            }
+        })
+        .await?;
+    Ok(ChunkedPath {
+        tree,
+        chunks: compressor.finish().await?,
+        nar_hash,
+        nar_size,
+    })
+}
+
+/// The walk behind [`chunk_path`]: hands every unique chunk to `sink` and
+/// returns the tree with the hash and size of its NAR.
+async fn walk_chunks(
+    root: PathBuf,
+    refs: &RefTable,
+    params: ChunkParams,
+    mut sink: impl FnMut(Chunk),
+) -> Result<(FileTree<ChunkList>, (Hash32, u64)), Error> {
     let mut events = harmonia_file_nar::dump(root.clone());
     let mut builder = TreeBuilder::new();
     let mut nar = NarHasher::new();
-    let mut chunks: Vec<Chunk> = Vec::new();
     let mut seen: BTreeSet<ChunkHash> = BTreeSet::new();
     // On-disk directory currently being walked (for cow_normalize).
     let mut current_dir = root.clone();
@@ -730,7 +785,7 @@ pub async fn chunk_path_with(
                 };
                 for chunk in file_chunks {
                     if seen.insert(chunk.hash) {
-                        chunks.push(chunk);
+                        sink(chunk);
                     }
                 }
                 builder.place(
@@ -744,13 +799,7 @@ pub async fn chunk_path_with(
         }
     }
 
-    let (nar_hash, nar_size) = nar.sink.finish()?;
-    Ok(ChunkedPath {
-        tree: builder.finish()?,
-        chunks,
-        nar_hash,
-        nar_size,
-    })
+    Ok((builder.finish()?, nar.sink.finish()?))
 }
 
 /// NAR hash and size of a path, computed by streaming harmonia's
@@ -1249,7 +1298,7 @@ mod tests {
             Err(Error::Io(_))
         ));
 
-        // Frames produced the production way (compress_chunks at
+        // Frames produced the production way (at
         // ZSTD_LEVEL) still extract fine, up to the largest chunk size.
         let big = test_data(MAX_CHUNK_SIZE as usize, 8);
         for data in [payload, big] {
@@ -1418,6 +1467,37 @@ mod tests {
         ] {
             assert_ne!(hash(chunks, rewrites), good, "{what}");
         }
+    }
+
+    #[tokio::test]
+    async fn compress_path_packs_the_chunks_of_chunk_path() {
+        let refs = RefTable::new(&[]);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("fixture");
+        std::fs::create_dir_all(&root).unwrap();
+        // Several compression jobs, and a file whose chunks all repeat.
+        std::fs::write(root.join("a"), test_data(COMPRESS_BATCH_SIZE * 3, 31)).unwrap();
+        std::fs::write(root.join("b"), test_data(COMPRESS_BATCH_SIZE * 3, 31)).unwrap();
+        std::fs::write(root.join("c"), b"small").unwrap();
+
+        let chunked = chunk_path(&root, &refs).await.unwrap();
+        let skipped = chunked.chunks[1].hash;
+        let compressed = compress_path(&root, &refs, |hash| *hash == skipped)
+            .await
+            .unwrap();
+        assert_eq!(compressed.tree, chunked.tree);
+        assert_eq!(compressed.nar_hash, chunked.nar_hash);
+        assert_eq!(compressed.nar_size, chunked.nar_size);
+
+        let mut one_by_one = PackBuilder::new();
+        for chunk in chunked.chunks.iter().filter(|chunk| chunk.hash != skipped) {
+            one_by_one.add(chunk).unwrap();
+        }
+        let mut from_frames = PackBuilder::new();
+        for frame in &compressed.chunks {
+            assert!(from_frames.add_compressed(frame.hash, &frame.frame, frame.uncompressed_size));
+        }
+        assert_eq!(from_frames.finish().hash, one_by_one.finish().hash);
     }
 
     #[tokio::test]
