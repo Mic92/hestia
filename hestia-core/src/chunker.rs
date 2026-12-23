@@ -9,20 +9,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Poll;
 
 use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
 use harmonia_file_nar::{NarByteStream, NarEvent, NarWriter};
 use tokio::io::AsyncReadExt as _;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::manifest::{
     ChunkHash, ChunkList, ChunkLocation, Directory, FileSystemObject, FileTree, Hash32, PackHash,
     Regular, Rewrite, Symlink,
 };
-use crate::refnorm::RefTable;
+use crate::refnorm::{HASH_LEN, RefTable};
 
 /// FastCDC parameters. Pinned: changing them changes every chunk boundary
 /// and therefore invalidates all existing chunks in the cache.
@@ -102,74 +104,37 @@ pub struct Chunk {
     pub data: Bytes,
 }
 
-/// Segment size for parallel chunking: FastCDC runs independently per
-/// segment, forcing a cut at each seam. A fixed constant (not core count),
-/// so chunk boundaries -- and dedup -- stay identical across machines.
+/// FastCDC runs independently on each segment of a file, which forces a cut
+/// at every seam. Large files are read, chunked and compressed one segment
+/// at a time. Pinned like the parameters above: it moves chunk boundaries.
 const CHUNK_SEGMENT_SIZE: usize = 16 * 1024 * 1024;
 
 /// Split file contents into content-defined chunks.
 ///
 /// Deterministic: boundaries depend only on the FastCDC parameters and the
-/// CHUNK_SEGMENT_SIZE seam cuts, never on core count. Multi-segment files
-/// chunk across cores so one big output is not stuck on a single core.
+/// CHUNK_SEGMENT_SIZE seam cuts.
 pub fn chunk_data(data: &Bytes) -> Vec<Chunk> {
-    chunk_data_with(data, ChunkParams::default())
+    (0..data.len())
+        .step_by(CHUNK_SEGMENT_SIZE)
+        .flat_map(|start| {
+            let end = (start + CHUNK_SEGMENT_SIZE).min(data.len());
+            chunk_segment(&data.slice(start..end), ChunkParams::default())
+        })
+        .collect()
 }
 
-/// [`chunk_data`] with explicit FastCDC parameters (experiments only).
-pub fn chunk_data_with(data: &Bytes, params: ChunkParams) -> Vec<Chunk> {
-    if data.is_empty() {
-        return Vec::new();
-    }
-    let segments = data.len().div_ceil(CHUNK_SEGMENT_SIZE);
-    if segments <= 1 {
-        return chunk_segment(data, 0, params);
-    }
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(segments);
-    if workers <= 1 {
-        return (0..segments)
-            .flat_map(|s| chunk_segment(data, s * CHUNK_SEGMENT_SIZE, params))
-            .collect();
-    }
-    let per_worker = segments.div_ceil(workers);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
-            .map(|w| {
-                let first = w * per_worker;
-                let last = ((w + 1) * per_worker).min(segments);
-                scope.spawn(move || {
-                    (first..last)
-                        .flat_map(|s| chunk_segment(data, s * CHUNK_SEGMENT_SIZE, params))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        let mut out = Vec::new();
-        for handle in handles {
-            out.extend(handle.join().expect("chunking worker panicked"));
-        }
-        out
-    })
-}
-
-/// Chunk one segment starting at `offset`, with file-absolute data slices.
-fn chunk_segment(data: &Bytes, offset: usize, params: ChunkParams) -> Vec<Chunk> {
-    let end = (offset + CHUNK_SEGMENT_SIZE).min(data.len());
+fn chunk_segment(data: &Bytes, params: ChunkParams) -> Vec<Chunk> {
     fastcdc::v2020::FastCDC::new(
-        &data[offset..end],
+        data,
         params.min as usize,
         params.avg as usize,
         params.max as usize,
     )
     .map(|cut| {
-        let start = offset + cut.offset;
-        let slice = data.slice(start..start + cut.length);
+        let data = data.slice(cut.offset..cut.offset + cut.length);
         Chunk {
-            hash: ChunkHash::digest(&slice),
-            data: slice,
+            hash: ChunkHash::digest(&data),
+            data,
         }
     })
     .collect()
@@ -295,23 +260,76 @@ fn compress_chunks(chunks: Vec<Chunk>) -> Result<Vec<CompressedChunk>, Error> {
 
 type CompressJob = tokio::task::JoinHandle<Result<Vec<CompressedChunk>, Error>>;
 
+/// Limits the file contents that [`compress_path`] calls sharing it hold in
+/// memory, counted from reading a segment to compressing its last chunk.
+/// Files up to 256 KiB that the dumper has read ahead come on top.
+#[derive(Debug, Clone)]
+pub struct ReadBudget(Arc<Semaphore>);
+
+impl ReadBudget {
+    /// Room for `segments` full segments of large files, at least one.
+    pub fn new(segments: usize) -> Self {
+        Self(Arc::new(Semaphore::new(
+            segments.max(1) * SEGMENT_BUFFER_SIZE,
+        )))
+    }
+}
+
+/// Where [`walk_chunks`] puts the chunks.
+trait ChunkSink {
+    /// Wait until `size` bytes of file contents may be read. The permit, if
+    /// any, is given back when the last chunk of these contents is dropped.
+    fn reserve(&mut self, size: usize)
+    -> impl Future<Output = Option<OwnedSemaphorePermit>> + Send;
+
+    fn push(&mut self, chunk: Chunk);
+}
+
+impl ChunkSink for Vec<Chunk> {
+    async fn reserve(&mut self, _size: usize) -> Option<OwnedSemaphorePermit> {
+        None
+    }
+
+    fn push(&mut self, chunk: Chunk) {
+        self.push(chunk);
+    }
+}
+
 /// Compresses chunks on the blocking pool while the walk goes on.
-#[derive(Default)]
-struct Compressor {
+struct Compressor<Skip> {
+    skip: Skip,
+    budget: ReadBudget,
     batch: Vec<Chunk>,
     batch_size: usize,
     jobs: Vec<CompressJob>,
 }
 
-impl Compressor {
+impl<Skip: Fn(&ChunkHash) -> bool + Send> ChunkSink for Compressor<Skip> {
+    async fn reserve(&mut self, size: usize) -> Option<OwnedSemaphorePermit> {
+        let budget = self.budget.0.clone();
+        if let Ok(permit) = budget.clone().try_acquire_many_owned(size as u32) {
+            return Some(permit);
+        }
+        // The batch holds permits. Waiting for more with it unstarted could
+        // leave every path waiting for another one.
+        self.flush();
+        let permit = budget.acquire_many_owned(size as u32).await;
+        Some(permit.expect("read budget is never closed"))
+    }
+
     fn push(&mut self, chunk: Chunk) {
+        if (self.skip)(&chunk.hash) {
+            return;
+        }
         self.batch_size += chunk.data.len();
         self.batch.push(chunk);
         if self.batch_size >= COMPRESS_BATCH_SIZE {
             self.flush();
         }
     }
+}
 
+impl<Skip> Compressor<Skip> {
     fn flush(&mut self) {
         if !self.batch.is_empty() {
             let batch = std::mem::take(&mut self.batch);
@@ -590,53 +608,19 @@ impl NarHasher {
     }
 }
 
-/// Files at or above this size are normalized on a copy-on-write mapping of
-/// the on-disk file: only pages containing a reference occurrence get
-/// copied, so a large binary no longer doubles its resident size during
-/// chunking. Below the threshold a plain copy is cheaper than open+mmap.
-const COW_NORMALIZE_THRESHOLD: u64 = 64 * 1024 * 1024;
+/// A segment, and the bytes after it that reference normalization looks at.
+const SEGMENT_BUFFER_SIZE: usize = CHUNK_SEGMENT_SIZE + HASH_LEN - 1;
 
-/// Files above this size are mapped instead of read: their chunks stay alive
-/// until they are compressed, and mapped ones are page cache the kernel can
-/// reclaim instead of heap.
-const MAP_THRESHOLD: u64 = 256 * 1024;
-
-/// Open a file for mapping. `None` when the size no longer matches the NAR
-/// walk's stat.
-fn open_unchanged(path: &Path, size: u64) -> Option<std::fs::File> {
-    let file = std::fs::File::open(path).ok()?;
-    (file.metadata().ok()?.len() == size).then_some(file)
+/// File contents together with their share of the [`ReadBudget`].
+struct SegmentBuffer {
+    data: Vec<u8>,
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
-/// The contents of a file from the NAR walk. Small files and files that
-/// cannot be mapped come from the walk's `reader`.
-async fn read_file(
-    path: &Path,
-    size: u64,
-    mut reader: impl tokio::io::AsyncRead + Unpin,
-) -> Result<Bytes, Error> {
-    if size > MAP_THRESHOLD
-        && let Some(file) = open_unchanged(path, size)
-        // SAFETY: store paths are immutable, see `cow_normalize`.
-        && let Ok(map) = unsafe { memmap2::Mmap::map(&file) }
-    {
-        let _ = map.advise(memmap2::Advice::Sequential);
-        return Ok(Bytes::from_owner(map));
+impl AsRef<[u8]> for SegmentBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
     }
-    let mut data = Vec::with_capacity(size as usize);
-    reader.read_to_end(&mut data).await?;
-    Ok(Bytes::from(data))
-}
-
-/// Normalize a file's references on a copy-on-write mapping of its on-disk
-/// contents. `None` when mapping fails (caller falls back to [`read_file`]).
-fn cow_normalize(path: &Path, size: u64, refs: &RefTable) -> Option<(Bytes, Vec<Rewrite>)> {
-    let file = open_unchanged(path, size)?;
-    // SAFETY: store paths are immutable once registered, so the mapped file
-    // is not truncated or rewritten underneath the mapping.
-    let mut map = unsafe { memmap2::MmapOptions::new().map_copy(&file).ok()? };
-    let rewrites = refs.normalize_in_place(&mut map);
-    Some((Bytes::from_owner(map), rewrites))
 }
 
 /// NAR permits arbitrary bytes in entry names and symlink targets, but the
@@ -671,8 +655,7 @@ pub async fn chunk_path_with(
     params: ChunkParams,
 ) -> Result<ChunkedPath, Error> {
     let mut chunks = Vec::new();
-    let (tree, (nar_hash, nar_size)) =
-        walk_chunks(path.into(), refs, params, |chunk| chunks.push(chunk)).await?;
+    let (tree, (nar_hash, nar_size)) = walk_chunks(path.into(), refs, params, &mut chunks).await?;
     Ok(ChunkedPath {
         tree,
         chunks,
@@ -682,23 +665,25 @@ pub async fn chunk_path_with(
 }
 
 /// [`chunk_path`], compressing chunks as they are found instead of keeping
-/// their data.
+/// their data. `budget` limits the data that waits for that.
 ///
 /// Chunks for which `skip` returns true are left out of the result. They
 /// still count for the tree and the NAR hash.
 pub async fn compress_path(
     path: impl Into<PathBuf>,
     refs: &RefTable,
-    skip: impl Fn(&ChunkHash) -> bool,
+    budget: ReadBudget,
+    skip: impl Fn(&ChunkHash) -> bool + Send,
 ) -> Result<ChunkedPath<CompressedChunk>, Error> {
-    let mut compressor = Compressor::default();
+    let mut compressor = Compressor {
+        skip,
+        budget,
+        batch: Vec::new(),
+        batch_size: 0,
+        jobs: Vec::new(),
+    };
     let (tree, (nar_hash, nar_size)) =
-        walk_chunks(path.into(), refs, ChunkParams::default(), |chunk| {
-            if !skip(&chunk.hash) {
-                compressor.push(chunk);
-            }
-        })
-        .await?;
+        walk_chunks(path.into(), refs, ChunkParams::default(), &mut compressor).await?;
     Ok(ChunkedPath {
         tree,
         chunks: compressor.finish().await?,
@@ -713,30 +698,21 @@ async fn walk_chunks(
     root: PathBuf,
     refs: &RefTable,
     params: ChunkParams,
-    mut sink: impl FnMut(Chunk),
+    sink: &mut impl ChunkSink,
 ) -> Result<(FileTree<ChunkList>, (Hash32, u64)), Error> {
-    let mut events = harmonia_file_nar::dump(root.clone());
+    let mut events = harmonia_file_nar::dump(root);
     let mut builder = TreeBuilder::new();
     let mut nar = NarHasher::new();
     let mut seen: BTreeSet<ChunkHash> = BTreeSet::new();
-    // On-disk directory currently being walked (for cow_normalize).
-    let mut current_dir = root.clone();
 
     while let Some(event) = events.next().await {
         match event? {
             NarEvent::StartDirectory { name } => {
                 let name = name_to_string(&name, "entry name")?;
-                if !name.is_empty() {
-                    current_dir.push(&name);
-                }
                 nar.start_directory(&name);
                 builder.start_directory(name);
             }
             NarEvent::EndDirectory => {
-                // The root directory has no name and was never pushed.
-                if current_dir != root {
-                    current_dir.pop();
-                }
                 nar.end_directory();
                 builder.end_directory()?;
             }
@@ -753,46 +729,52 @@ async fn walk_chunks(
                 name,
                 executable,
                 size,
-                reader,
+                mut reader,
             } => {
                 let entry_name = name_to_string(&name, "entry name")?;
-                // The root has no name, and joining an empty one would add a
-                // trailing slash that does not open for a file.
-                let file_path = if entry_name.is_empty() {
-                    root.clone()
-                } else {
-                    current_dir.join(&entry_name)
-                };
-                // Large files with references normalize on a copy-on-write
-                // mapping; everything else uses the file's bytes, which
-                // normalize clones without copying when reference-free.
-                let cow = if !refs.is_empty() && size >= COW_NORMALIZE_THRESHOLD {
-                    cow_normalize(&file_path, size, refs)
-                } else {
-                    None
-                };
-                let (normalized, rewrites) = match cow {
-                    Some(normalized) => normalized,
-                    None => refs.normalize(&read_file(&file_path, size, reader).await?),
-                };
-                let file_chunks = chunk_data_with(&normalized, params);
                 nar.start_file(&entry_name, executable, size);
-                nar.chunks(&file_chunks, 0, refs, &rewrites)?;
-                nar.end_file(size);
-                let list = ChunkList {
-                    chunks: file_chunks.iter().map(|chunk| chunk.hash).collect(),
-                    rewrites,
-                };
-                for chunk in file_chunks {
-                    if seen.insert(chunk.hash) {
-                        sink(chunk);
+                let mut contents = ChunkList::default();
+                let mut offset = 0;
+                // Start of the next segment, read ahead for normalization.
+                let mut ahead: Vec<u8> = Vec::new();
+                while offset < size {
+                    let left = usize::try_from(size - offset).unwrap_or(usize::MAX);
+                    let len = left.min(CHUNK_SEGMENT_SIZE);
+                    let buffer_len = left.min(SEGMENT_BUFFER_SIZE);
+
+                    let permit = sink.reserve(buffer_len).await;
+                    let mut data = Vec::with_capacity(buffer_len);
+                    data.append(&mut ahead);
+                    (&mut reader)
+                        .take((buffer_len - data.len()) as u64)
+                        .read_to_end(&mut data)
+                        .await?;
+                    if data.len() != buffer_len {
+                        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
                     }
+
+                    refs.normalize_segment(&mut data, offset, len, &mut contents.rewrites);
+                    ahead.extend_from_slice(&data[len..]);
+                    let data = Bytes::from_owner(SegmentBuffer {
+                        data,
+                        _permit: permit,
+                    });
+                    let chunks = chunk_segment(&data.slice(..len), params);
+                    nar.chunks(&chunks, offset, refs, &contents.rewrites)?;
+                    for chunk in chunks {
+                        contents.chunks.push(chunk.hash);
+                        if seen.insert(chunk.hash) {
+                            sink.push(chunk);
+                        }
+                    }
+                    offset += len as u64;
                 }
+                nar.end_file(size);
                 builder.place(
                     entry_name,
                     FileTree(FileSystemObject::Regular(Regular {
                         executable,
-                        contents: list,
+                        contents,
                     })),
                 )?;
             }
@@ -1090,9 +1072,8 @@ mod tests {
 
     #[test]
     fn multi_segment_chunking_covers_and_is_deterministic() {
-        // Spans several CHUNK_SEGMENT_SIZE segments, exercising the parallel
-        // path: chunks must stay in order, cover the input, and match a
-        // second run byte-for-byte (core count must not affect boundaries).
+        // Spans several CHUNK_SEGMENT_SIZE segments: chunks must stay in
+        // order, cover the input, and match a second run byte-for-byte.
         let data = test_data(CHUNK_SEGMENT_SIZE * 3 + 1234, 99);
         let chunks = chunk_data(&data);
         assert_eq!(chunks, chunk_data(&data));
@@ -1298,8 +1279,7 @@ mod tests {
             Err(Error::Io(_))
         ));
 
-        // Frames produced the production way (at
-        // ZSTD_LEVEL) still extract fine, up to the largest chunk size.
+        // Frames produced the production way (at ZSTD_LEVEL) still extract fine, up to the largest chunk size.
         let big = test_data(MAX_CHUNK_SIZE as usize, 8);
         for data in [payload, big] {
             let expected = ChunkHash::digest(&data);
@@ -1470,6 +1450,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn large_file_is_chunked_like_its_whole_content() {
+        // A reference across the seam between segments, one that ends at the
+        // seam, one that starts there, and a last segment shorter than the
+        // read-ahead.
+        const DEP: &str = "0d71ygfwbmy1xjlbj1v027dfmy9cjm9c";
+        let reference = format!("{DEP}-libdep").parse().unwrap();
+        let refs = RefTable::new(std::slice::from_ref(&reference));
+        let mut data = test_data(CHUNK_SEGMENT_SIZE * 4 + 7, 37).to_vec();
+        for offset in [
+            CHUNK_SEGMENT_SIZE - 5,
+            CHUNK_SEGMENT_SIZE * 2 - HASH_LEN,
+            CHUNK_SEGMENT_SIZE * 3,
+            CHUNK_SEGMENT_SIZE * 4 + 7 - HASH_LEN,
+        ] {
+            data[offset..offset + HASH_LEN].copy_from_slice(DEP.as_bytes());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("large");
+        std::fs::write(&file, &data).unwrap();
+
+        let (normalized, rewrites) = refs.normalize(&data);
+        assert_eq!(rewrites.len(), 4);
+        let expected = ChunkList {
+            chunks: chunk_data(&normalized).iter().map(|c| c.hash).collect(),
+            rewrites,
+        };
+
+        let chunked = chunk_path(&file, &refs).await.unwrap();
+        let FileSystemObject::Regular(regular) = &chunked.tree.0 else {
+            panic!("expected a file");
+        };
+        assert_eq!(regular.contents, expected);
+        let on_disk = nar_hash_and_size(&file).await.unwrap();
+        assert_eq!((chunked.nar_hash, chunked.nar_size), on_disk);
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_budget_does_not_hold_it() {
+        // The first file is too small to start a compression job, and the
+        // second one does not fit into the budget next to it.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), test_data(COMPRESS_BATCH_SIZE - 1, 41)).unwrap();
+        std::fs::write(dir.path().join("b"), test_data(CHUNK_SEGMENT_SIZE, 43)).unwrap();
+        let budget = ReadBudget::new(1);
+        let refs = RefTable::new(&[]);
+        let compress = compress_path(dir.path(), &refs, budget.clone(), |_| false);
+        tokio::time::timeout(std::time::Duration::from_secs(60), compress)
+            .await
+            .expect("waits for its own chunks")
+            .unwrap();
+        assert_eq!(budget.0.available_permits(), SEGMENT_BUFFER_SIZE);
+    }
+
+    #[tokio::test]
     async fn compress_path_packs_the_chunks_of_chunk_path() {
         let refs = RefTable::new(&[]);
         let dir = tempfile::tempdir().unwrap();
@@ -1482,7 +1516,7 @@ mod tests {
 
         let chunked = chunk_path(&root, &refs).await.unwrap();
         let skipped = chunked.chunks[1].hash;
-        let compressed = compress_path(&root, &refs, |hash| *hash == skipped)
+        let compressed = compress_path(&root, &refs, ReadBudget::new(1), |hash| *hash == skipped)
             .await
             .unwrap();
         assert_eq!(compressed.tree, chunked.tree);

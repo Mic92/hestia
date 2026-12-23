@@ -110,7 +110,8 @@ reference-free files pass through untouched (and keep the single-chunk
 zero-copy fast path). Correctness is checked, not assumed: the write
 pipeline derives the NAR hash from the chunks and the position table
 and compares it with the one Nix recorded before upload, and the
-substituter re-verifies the full NAR hash before serving. Any disagreement is a 404, and Nix falls through.
+substituter re-verifies the full NAR hash before serving. Any
+disagreement is a 404, and Nix falls through.
 
 ### Roots and GC
 
