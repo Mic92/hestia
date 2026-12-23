@@ -48,9 +48,31 @@ pub const PACK_TARGET_SIZE: u64 = 64 * 1024 * 1024;
 /// How many packs upload concurrently during a drain.
 const UPLOAD_CONCURRENCY: usize = 4;
 
-/// Upper bound on paths chunked and NAR-verified concurrently; the actual
-/// width is capped at the CPU count.
+/// Upper bound on paths chunked and NAR-verified concurrently.
 const CHUNK_CONCURRENCY: usize = 32;
+
+/// harmonia's dumper keeps up to 25 files open per path.
+const OPEN_FILES_PER_PATH: u64 = 32;
+const OPEN_FILES_RESERVED: u64 = 96;
+
+fn chunk_concurrency(cpus: usize, open_files: u64) -> usize {
+    let by_files = open_files.saturating_sub(OPEN_FILES_RESERVED) / OPEN_FILES_PER_PATH;
+    cpus.min(CHUNK_CONCURRENCY)
+        .min(usize::try_from(by_files).unwrap_or(usize::MAX))
+        .max(1)
+}
+
+fn open_file_limit() -> u64 {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit only writes to the struct it is given.
+    match unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } {
+        0 => limit.rlim_cur,
+        _ => u64::MAX,
+    }
+}
 
 /// Upper bound on the summed NAR size of paths chunked and verified
 /// concurrently. The path-count cap alone does not bound memory: a few
@@ -424,10 +446,8 @@ impl PipelineContext {
         // pack (compress concurrently, then seal packs), upload. The
         // CPU-heavy chunk/verify and compress steps run across cores; the
         // dedup and packing glue is serial but cheap.
-        let concurrency = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(CHUNK_CONCURRENCY);
+        let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let concurrency = chunk_concurrency(cpus, open_file_limit());
         let (chunks_tx, chunks_rx) = tokio::sync::mpsc::channel::<Vec<chunker::Chunk>>(concurrency);
         let (pack_tx, pack_rx) = tokio::sync::mpsc::channel::<chunker::Pack>(2);
 
