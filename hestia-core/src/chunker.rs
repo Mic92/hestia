@@ -16,6 +16,7 @@ use std::task::Poll;
 use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
 use harmonia_file_nar::{NarByteStream, NarEvent, NarWriter};
+use tokio::io::AsyncReadExt as _;
 
 use crate::manifest::{
     ChunkHash, ChunkList, ChunkLocation, Directory, FileSystemObject, FileTree, Hash32, PackHash,
@@ -473,14 +474,42 @@ impl TreeBuilder {
 /// chunking. Below the threshold a plain copy is cheaper than open+mmap.
 const COW_NORMALIZE_THRESHOLD: u64 = 64 * 1024 * 1024;
 
-/// Normalize a file's references on a copy-on-write mapping of its on-disk
-/// contents. `None` when mapping fails or the size no longer matches the
-/// NAR walk's stat (caller falls back to the buffered path).
-fn cow_normalize(path: &Path, size: u64, refs: &RefTable) -> Option<(Bytes, Vec<Rewrite>)> {
+/// Files above this size are mapped instead of read: their chunks stay alive
+/// until they are compressed, and mapped ones are page cache the kernel can
+/// reclaim instead of heap.
+const MAP_THRESHOLD: u64 = 256 * 1024;
+
+/// Open a file for mapping. `None` when the size no longer matches the NAR
+/// walk's stat.
+fn open_unchanged(path: &Path, size: u64) -> Option<std::fs::File> {
     let file = std::fs::File::open(path).ok()?;
-    if file.metadata().ok()?.len() != size {
-        return None;
+    (file.metadata().ok()?.len() == size).then_some(file)
+}
+
+/// The contents of a file from the NAR walk. Small files and files that
+/// cannot be mapped come from the walk's `reader`.
+async fn read_file(
+    path: &Path,
+    size: u64,
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+) -> Result<Bytes, Error> {
+    if size > MAP_THRESHOLD
+        && let Some(file) = open_unchanged(path, size)
+        // SAFETY: store paths are immutable, see `cow_normalize`.
+        && let Ok(map) = unsafe { memmap2::Mmap::map(&file) }
+    {
+        let _ = map.advise(memmap2::Advice::Sequential);
+        return Ok(Bytes::from_owner(map));
     }
+    let mut data = Vec::with_capacity(size as usize);
+    reader.read_to_end(&mut data).await?;
+    Ok(Bytes::from(data))
+}
+
+/// Normalize a file's references on a copy-on-write mapping of its on-disk
+/// contents. `None` when mapping fails (caller falls back to [`read_file`]).
+fn cow_normalize(path: &Path, size: u64, refs: &RefTable) -> Option<(Bytes, Vec<Rewrite>)> {
+    let file = open_unchanged(path, size)?;
     // SAFETY: store paths are immutable once registered, so the mapped file
     // is not truncated or rewritten underneath the mapping.
     let mut map = unsafe { memmap2::MmapOptions::new().map_copy(&file).ok()? };
@@ -557,17 +586,24 @@ pub async fn chunk_path_with(
                 reader,
             } => {
                 let entry_name = name_to_string(&name, "entry name")?;
+                // The root has no name, and joining an empty one would add a
+                // trailing slash that does not open for a file.
+                let file_path = if entry_name.is_empty() {
+                    root.clone()
+                } else {
+                    current_dir.join(&entry_name)
+                };
                 // Large files with references normalize on a copy-on-write
-                // mapping; everything else uses the event reader's bytes,
-                // which normalize clones without copying when reference-free.
+                // mapping; everything else uses the file's bytes, which
+                // normalize clones without copying when reference-free.
                 let cow = if !refs.is_empty() && size >= COW_NORMALIZE_THRESHOLD {
-                    cow_normalize(&current_dir.join(&entry_name), size, refs)
+                    cow_normalize(&file_path, size, refs)
                 } else {
                     None
                 };
                 let (normalized, rewrites) = match cow {
                     Some(normalized) => normalized,
-                    None => refs.normalize(&reader.into_bytes()),
+                    None => refs.normalize(&read_file(&file_path, size, reader).await?),
                 };
                 let file_chunks = chunk_data_with(&normalized, params);
                 let list = ChunkList {
