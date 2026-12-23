@@ -151,6 +151,36 @@ impl RefTable {
         }
         Ok(())
     }
+
+    /// Hand `data`, the normalized content at `offset` of a file, to `sink`
+    /// with the references restored. `rewrites` is the table of the whole
+    /// file; an occurrence may reach beyond either end of `data`.
+    pub fn restored_pieces(
+        &self,
+        data: &[u8],
+        offset: u64,
+        rewrites: &[Rewrite],
+        mut sink: impl FnMut(&[u8]),
+    ) -> Result<(), Error> {
+        const LEN: u64 = HASH_LEN as u64;
+        let end = offset + data.len() as u64;
+        let first = rewrites.partition_point(|rewrite| rewrite.offset + LEN <= offset);
+        let mut done = offset;
+        for rewrite in rewrites[first..].iter().take_while(|r| r.offset < end) {
+            let index = rewrite.ref_index as usize;
+            let hash = self.hashes.get(index).ok_or(Error::IndexOutOfRange {
+                index,
+                len: self.hashes.len(),
+            })?;
+            let from = rewrite.offset.max(offset);
+            let to = (rewrite.offset + LEN).min(end);
+            sink(&data[(done - offset) as usize..(from - offset) as usize]);
+            sink(&hash[(from - rewrite.offset) as usize..(to - rewrite.offset) as usize]);
+            done = to;
+        }
+        sink(&data[(done - offset) as usize..]);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -200,6 +230,26 @@ mod tests {
         let in_place_rewrites = table.normalize_in_place(&mut in_place);
         assert_eq!(in_place, normalized);
         assert_eq!(in_place_rewrites, rewrites);
+    }
+
+    #[test]
+    fn restored_pieces_match_restore_at_every_split() {
+        let table = RefTable::new(&[store_path(GLIBC_A, "glibc"), store_path(SELF, "hello")]);
+        let original = Bytes::from(format!("ab{GLIBC_A}{SELF}cd{GLIBC_A}"));
+        let (normalized, rewrites) = table.normalize(&original);
+        assert_eq!(rewrites.len(), 3);
+
+        for split in 0..=normalized.len() {
+            let mut restored = Vec::new();
+            for (offset, piece) in [(0, &normalized[..split]), (split, &normalized[split..])] {
+                table
+                    .restored_pieces(piece, offset as u64, &rewrites, |bytes| {
+                        restored.extend_from_slice(bytes)
+                    })
+                    .unwrap();
+            }
+            assert_eq!(restored, original, "split at {split}");
+        }
     }
 
     #[test]

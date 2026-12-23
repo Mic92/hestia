@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::chunker::{self, PackBuilder, chunk_path, compress_chunks, nar_hash_from_chunks};
+use crate::chunker::{self, PackBuilder, chunk_path, compress_chunks};
 use crate::gha::Error as GhaError;
 use crate::gha::blob;
 use crate::gha::savemutable::SaveMutable;
@@ -291,8 +291,6 @@ struct PreparedPath {
 struct ReadyPath {
     info: PathInfo,
     chunked: chunker::ChunkedPath,
-    nar_hash: crate::manifest::NarHash,
-    nar_size: u64,
     elapsed: std::time::Duration,
 }
 
@@ -490,20 +488,10 @@ impl PipelineContext {
                                 return Verified::ChunkFailed;
                             }
                         };
-                        let chunk_map = chunked.chunk_map();
                         // Integrity gate: the chunked representation must
                         // reproduce the NAR hash Nix recorded. A mismatch
                         // means hestia would serve corrupt data; never upload.
-                        let (nar_hash, nar_size) =
-                            match nar_hash_from_chunks(&chunked.tree, &chunk_map, &refs).await {
-                                Ok(result) => result,
-                                Err(err) => {
-                                    eprintln!(
-                                        "hestia: NOT uploading {path}: NAR replay failed: {err}"
-                                    );
-                                    return Verified::ChunkFailed;
-                                }
-                            };
+                        let (nar_hash, nar_size) = (chunked.nar_hash, chunked.nar_size);
                         if nar_hash != info.nar_hash || nar_size != info.nar_size {
                             eprintln!(
                                 "hestia: NOT uploading {path}: chunked NAR hash {nar_hash} (size \
@@ -516,8 +504,6 @@ impl PipelineContext {
                         Verified::Ready(Box::new(ReadyPath {
                             info,
                             chunked,
-                            nar_hash,
-                            nar_size,
                             elapsed: started.elapsed(),
                         }))
                     })
@@ -539,8 +525,6 @@ impl PipelineContext {
                 let ReadyPath {
                     info,
                     chunked,
-                    nar_hash,
-                    nar_size,
                     elapsed,
                 } = *ready;
                 chunk_time += elapsed;
@@ -562,8 +546,8 @@ impl PipelineContext {
                         // metadata from the builder's.
                         references: info.references,
                         store_path: info.store_path,
-                        nar_hash,
-                        nar_size,
+                        nar_hash: chunked.nar_hash,
+                        nar_size: chunked.nar_size,
                         ca: info.ca,
                         deriver: info.deriver,
                         tree: chunked.tree,
