@@ -807,10 +807,19 @@ async fn manifest_cleanup_preserves_ref_heads_and_protected_entries() {
 
         // Exercise both the issue's young main entry and an aged main head:
         // a higher PR index supersedes neither one.
-        for main_age in [60, 2 * HOUR] {
+        // Other refs keep their head in their own family. Their leftovers
+        // in the default branch's family all go.
+        let families = [
+            (MANIFEST_PREFIX, vec![2, 3, 4, 7]),
+            (BRANCH_MANIFEST_PREFIX, vec![2, 7]),
+        ];
+        for (main_age, (family, deleted)) in [60, 2 * HOUR]
+            .into_iter()
+            .flat_map(|age| families.iter().map(move |family| (age, family)))
+        {
             let entry = |id, suffix, ref_name, version, created: String| {
                 json!({
-                    "id": id, "key": format!("{MANIFEST_PREFIX}#{suffix}"),
+                    "id": id, "key": format!("{family}#{suffix}"),
                     "ref": ref_name, "version": version, "created_at": created,
                 })
             };
@@ -838,10 +847,10 @@ async fn manifest_cleanup_preserves_ref_heads_and_protected_entries() {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|entry| entry["id"] != 2 && entry["id"] != 7)
+                .filter(|entry| !deleted.contains(&entry["id"].as_u64().unwrap()))
                 .cloned()
                 .collect();
-            assert_eq!(gc.cleanup_manifests(T0).await.unwrap(), 2);
+            assert_eq!(gc.cleanup_manifests(T0).await.unwrap(), deleted.len());
             assert_eq!(*entries.lock().unwrap(), expected);
             assert_eq!(gc.cleanup_manifests(T0).await.unwrap(), 0);
             assert!(!gc.rest.delete_by_id(2).await.unwrap());
@@ -1175,6 +1184,29 @@ async fn gc_deletes_only_the_default_branch_copy_of_a_pack() {
         let left = sim.rest.list_caches(&key).await.unwrap();
         let refs: Vec<&str> = left.iter().map(|entry| entry.ref_name.as_str()).collect();
         assert_eq!(refs, ["refs/pull/7/merge"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn gc_runs_when_only_another_ref_left_manifests_in_the_default_family() {
+    timed(async {
+        let fake = FakeGha::start().await;
+        let http = client();
+        let sim = SimCache::new(&fake, &http);
+
+        fake.set_clock(T0);
+        fake.set_ref("refs/pull/7/merge");
+        SaveMutable::new(&sim.twirp, &sim.http, MANIFEST_PREFIX)
+            .save(|_| Ok(Vec::new()))
+            .await
+            .unwrap();
+        fake.set_ref("refs/heads/main");
+        let now = T0 + 2 * DAY;
+        fake.set_clock(now);
+        let report = sim.gc(GcPolicy::default()).run(false, now).await.unwrap();
+
+        assert_eq!(report.manifests_deleted, 1);
     })
     .await;
 }

@@ -808,7 +808,7 @@ impl GcContext {
                     .list_caches(&prefix)
                     .await?
                     .iter()
-                    .filter(|entry| entry.version == self.twirp.version())
+                    .filter(|entry| self.judges(entry))
                     .count();
                 if versions > 0 {
                     return Err(Error::ManifestLookupInconsistent(versions));
@@ -1186,8 +1186,18 @@ impl GcContext {
         Ok(deleted)
     }
 
-    async fn cleanup_family(&self, prefix: &str, now: u64) -> Result<usize, Error> {
-        let prefix = format!("{prefix}#");
+    async fn cleanup_family(&self, family: &str, now: u64) -> Result<usize, Error> {
+        // Left by other refs before they had a family of their own. GitHub
+        // serves a ref its own entries first, so these hide the default
+        // branch's manifests from it.
+        let stray = |entry: &CacheEntry| {
+            family == self.manifest_prefix
+                && self
+                    .default_ref
+                    .as_ref()
+                    .is_some_and(|default_ref| entry.ref_name != *default_ref)
+        };
+        let prefix = format!("{family}#");
         let entries = self.rest.list_caches(&prefix).await?;
         let indexed: Vec<(u64, &CacheEntry)> = entries
             .iter()
@@ -1217,7 +1227,7 @@ impl GcContext {
                 continue;
             };
             let age = now.saturating_sub(created);
-            if index < newest_by_ref[entry.ref_name.as_str()]
+            if (index < newest_by_ref[entry.ref_name.as_str()] || stray(entry))
                 && age > self.policy.min_age
                 && self.rest.delete_by_id(entry.id).await?
             {
