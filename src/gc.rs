@@ -1147,7 +1147,7 @@ impl GcContext {
         for pack in packs {
             if !self
                 .rest
-                .delete_by_key(&pack_cache_key(pack))
+                .delete_by_key(&pack_cache_key(pack), self.default_ref.as_deref())
                 .await?
                 .is_empty()
             {
@@ -1163,7 +1163,12 @@ impl GcContext {
     pub async fn delete_orphans(&self, keys: &BTreeSet<String>) -> Result<usize, Error> {
         let mut deleted = 0;
         for key in keys {
-            if !self.rest.delete_by_key(key).await?.is_empty() {
+            if !self
+                .rest
+                .delete_by_key(key, self.default_ref.as_deref())
+                .await?
+                .is_empty()
+            {
                 deleted += 1;
             }
         }

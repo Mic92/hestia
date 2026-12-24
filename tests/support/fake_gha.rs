@@ -138,9 +138,11 @@ impl Inner {
             .find(|e| e.git_ref == self.git_ref && e.key == key && e.version == version)
     }
 
-    fn remove_by_key(&mut self, key: &str) -> Vec<Entry> {
-        let (removed, kept): (Vec<Entry>, Vec<Entry>) =
-            self.entries.drain(..).partition(|e| e.key == key);
+    fn remove_by_key(&mut self, key: &str, git_ref: Option<&str>) -> Vec<Entry> {
+        let (removed, kept): (Vec<Entry>, Vec<Entry>) = self
+            .entries
+            .drain(..)
+            .partition(|e| e.key == key && git_ref.is_none_or(|git_ref| e.git_ref == git_ref));
         self.entries = kept;
         for entry in &removed {
             let _ = std::fs::remove_file(self.blob_path(entry.id));
@@ -456,6 +458,8 @@ async fn blob_get(
 struct ListQuery {
     #[serde(default)]
     key: String,
+    #[serde(default, rename = "ref")]
+    git_ref: Option<String>,
     #[serde(default)]
     page: Option<u64>,
     #[serde(default)]
@@ -516,7 +520,7 @@ async fn rest_list(State(state): State<AppState>, Query(query): Query<ListQuery>
 
 async fn rest_delete(State(state): State<AppState>, Query(query): Query<ListQuery>) -> Response {
     let mut inner = state.inner.lock().unwrap();
-    let removed = inner.remove_by_key(&query.key);
+    let removed = inner.remove_by_key(&query.key, query.git_ref.as_deref());
     if removed.is_empty() {
         return (
             StatusCode::NOT_FOUND,
@@ -551,7 +555,7 @@ async fn rest_delete_by_id(
 
 async fn test_evict(State(state): State<AppState>, Query(query): Query<ListQuery>) -> Response {
     let mut inner = state.inner.lock().unwrap();
-    let removed = inner.remove_by_key(&query.key);
+    let removed = inner.remove_by_key(&query.key, query.git_ref.as_deref());
     Json(json!({ "evicted": removed.len() })).into_response()
 }
 

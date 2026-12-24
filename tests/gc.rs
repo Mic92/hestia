@@ -18,6 +18,7 @@ use hestia::gha::savemutable::SaveMutable;
 use hestia::manifest::{FileSystemObject, Manifest, PackHash};
 use hestia::pipeline::{BRANCH_MANIFEST_PREFIX, MANIFEST_PREFIX};
 
+use support::common::store_entry;
 use support::fake_gha::FakeGha;
 use support::sim::{SimCache, SimPath, last_accessed, one_byte_reads};
 
@@ -1149,6 +1150,31 @@ async fn gc_leaves_other_refs_their_packs() {
             let keys: Vec<&str> = manifests.iter().map(|entry| entry.key.as_str()).collect();
             assert_eq!(keys, ["m3b#2"]);
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn gc_deletes_only_the_default_branch_copy_of_a_pack() {
+    timed(async {
+        let fake = FakeGha::start().await;
+        let http = client();
+        let sim = SimCache::new(&fake, &http);
+        let key = pack_cache_key(&PackHash::digest(b"same pack"));
+
+        fake.set_clock(T0);
+        for git_ref in ["refs/pull/7/merge", "refs/heads/main"] {
+            fake.set_ref(git_ref);
+            store_entry(&sim.twirp, &sim.http, &key, b"same pack").await;
+        }
+        let now = T0 + 2 * DAY;
+        fake.set_clock(now);
+        let report = sim.gc(GcPolicy::default()).run(false, now).await.unwrap();
+
+        assert_eq!(report.orphans_deleted, 1);
+        let left = sim.rest.list_caches(&key).await.unwrap();
+        let refs: Vec<&str> = left.iter().map(|entry| entry.ref_name.as_str()).collect();
+        assert_eq!(refs, ["refs/pull/7/merge"]);
     })
     .await;
 }

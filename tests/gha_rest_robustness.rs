@@ -365,7 +365,7 @@ async fn delete_retries_after_secondary_rate_limit() {
             if by_id {
                 assert!(rest.delete_by_id(1).await.unwrap());
             } else {
-                let deleted = rest.delete_by_key("pack-rate-limited").await.unwrap();
+                let deleted = rest.delete_by_key("pack-rate-limited", None).await.unwrap();
                 assert_eq!(deleted.len(), 1);
             }
             assert_eq!(state.lock().unwrap().requests.len(), 2);
@@ -399,7 +399,7 @@ async fn rate_limiting_that_never_lifts_is_an_error_not_a_hang() {
         let rest = RestClient::new(reqwest::Client::new(), &url, "fake/repo", "fake-token")
             .with_pacing(Duration::ZERO, Duration::from_millis(10));
 
-        let err = rest.delete_by_key("pack-never").await.unwrap_err();
+        let err = rest.delete_by_key("pack-never", None).await.unwrap_err();
         assert!(
             err.to_string().contains("403"),
             "error should carry the HTTP status: {err}"
@@ -417,9 +417,9 @@ async fn mutating_requests_are_paced() {
         let rest = RestClient::new(reqwest::Client::new(), &url, "fake/repo", "fake-token")
             .with_pacing(interval, Duration::from_secs(1));
 
-        rest.delete_by_key("pack-0").await.unwrap();
+        rest.delete_by_key("pack-0", None).await.unwrap();
         assert!(rest.clone().delete_by_id(1).await.unwrap());
-        rest.delete_by_key("pack-2").await.unwrap();
+        rest.delete_by_key("pack-2", None).await.unwrap();
 
         // Three deletes, two enforced gaps. Checking the gap between
         // consecutive server-side arrivals (not total elapsed time) so a

@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! GET    /repos/{repo}/actions/caches?key={prefix}&per_page=&page=
-//! DELETE /repos/{repo}/actions/caches?key={key}
+//! DELETE /repos/{repo}/actions/caches?key={key}&ref={ref}
 //! DELETE /repos/{repo}/actions/caches/{id}
 //! ```
 //!
@@ -442,14 +442,22 @@ impl RestClient {
         }
     }
 
-    /// Delete all cache entries with exactly this key (across versions/refs).
-    /// Returns the deleted entries. Deleting a non-existent key is not an
-    /// error and returns an empty list (GC idempotence).
-    pub async fn delete_by_key(&self, key: &str) -> Result<Vec<CacheEntry>, Error> {
+    /// Delete all cache entries with exactly this key (across versions, and
+    /// across refs unless `git_ref` is given). Returns the deleted entries.
+    /// Deleting a non-existent key is not an error and returns an empty list
+    /// (GC idempotence).
+    pub async fn delete_by_key(
+        &self,
+        key: &str,
+        git_ref: Option<&str>,
+    ) -> Result<Vec<CacheEntry>, Error> {
         let url = self.caches_url();
-        let request = self
+        let mut request = self
             .request(reqwest::Method::DELETE, &url)
             .query(&[("key", key)]);
+        if let Some(git_ref) = git_ref {
+            request = request.query(&[("ref", git_ref)]);
+        }
         match self.send(&url, request, true).await {
             Ok(response) => Ok(response.json::<CacheList>().await?.actions_caches),
             // GitHub returns 404 when nothing matched the key.
