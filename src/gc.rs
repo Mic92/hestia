@@ -51,7 +51,7 @@ use crate::gha::{Error as GhaError, blob};
 use crate::manifest::{
     Blake3Pack, ChunkHash, ChunkLocation, FileSystemObject, Manifest, PackHash, PackInfo, PathHash,
 };
-use crate::pipeline::{MANIFEST_PREFIX, now_unix, upload_pack};
+use crate::pipeline::{MANIFEST_PREFIX, PR_MANIFEST_PREFIX, now_unix, upload_pack};
 
 pub const SECS_PER_HOUR: u64 = 3_600;
 pub const SECS_PER_DAY: u64 = 86_400;
@@ -808,7 +808,9 @@ impl GcContext {
     /// namespace. The listing is prefix-based and version-blind, so it
     /// also returns same-key entries of other namespaces (salted runs,
     /// foreign workflows): not ours to delete as orphans, and they must
-    /// not mask an eviction of our own entry during reconcile.
+    /// not mask an eviction of our own entry during reconcile. Neither are
+    /// the packs of pull requests, whose manifests GC has no access to:
+    /// GitHub evicts them.
     pub async fn observe_packs(&self) -> Result<Vec<PackObservation>, Error> {
         Ok(self
             .rest
@@ -816,6 +818,7 @@ impl GcContext {
             .await?
             .iter()
             .filter(|entry| entry.version == self.twirp.version())
+            .filter(|entry| !entry.ref_name.starts_with("refs/pull/"))
             .map(PackObservation::from_entry)
             .collect())
     }
@@ -1160,7 +1163,15 @@ impl GcContext {
     /// `K < newest` within each ref). Without this, every drain and GC
     /// commit leaves one dead entry behind forever.
     pub async fn cleanup_manifests(&self, now: u64) -> Result<usize, Error> {
-        let prefix = format!("{}#", self.manifest_prefix);
+        let mut deleted = 0;
+        for prefix in [&self.manifest_prefix, PR_MANIFEST_PREFIX] {
+            deleted += self.cleanup_family(prefix, now).await?;
+        }
+        Ok(deleted)
+    }
+
+    async fn cleanup_family(&self, prefix: &str, now: u64) -> Result<usize, Error> {
+        let prefix = format!("{prefix}#");
         let entries = self.rest.list_caches(&prefix).await?;
         let indexed: Vec<(u64, &CacheEntry)> = entries
             .iter()

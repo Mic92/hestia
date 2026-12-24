@@ -49,7 +49,9 @@ const MAX_PACK_VERIFY_ENTRIES: u64 = 1000;
 use crate::cli::ServeArgs;
 use crate::gha::twirp::TwirpClient;
 use crate::pathinfo::StoreDatabase;
-use crate::pipeline::{self, AccessLog, MANIFEST_PREFIX, PipelineContext, now_unix};
+use crate::pipeline::{
+    self, AccessLog, MANIFEST_PREFIX, PR_MANIFEST_PREFIX, PipelineContext, now_unix,
+};
 use crate::protocol::{DrainStats, Request, Response, encode_line};
 use crate::substituter::{ManifestStore, Substituter, verify_packs};
 use crate::upstream::UpstreamFilter;
@@ -418,6 +420,16 @@ impl Daemon {
     }
 }
 
+/// The manifest family that a run on `git_ref` writes, and one that it only
+/// reads.
+fn manifest_families(git_ref: Option<&str>) -> (&'static str, Option<&'static str>) {
+    if git_ref.is_some_and(|git_ref| git_ref.starts_with("refs/pull/")) {
+        (PR_MANIFEST_PREFIX, Some(MANIFEST_PREFIX))
+    } else {
+        (MANIFEST_PREFIX, None)
+    }
+}
+
 /// Load the newest committed manifest and publish it into the served
 /// store if it is newer than the current view. A drain may have published
 /// a newer manifest while the load was in flight (or the load may return a
@@ -428,12 +440,10 @@ async fn load_published_manifest(
     twirp: &TwirpClient,
     http: &reqwest::Client,
     manifest_store: &ManifestStore,
+    (own, base): (&str, Option<&str>),
 ) {
-    let save = crate::gha::savemutable::SaveMutable::new(twirp, http, MANIFEST_PREFIX);
-    match save.load().await {
-        Ok(Some(entry)) => manifest_store
-            .set_version_if_newer(pipeline::decode_manifest_or_empty(&entry.data), entry.index),
-        Ok(None) => {}
+    match pipeline::load_manifests(twirp, http, own, base).await {
+        Ok((version, manifest)) => manifest_store.set_version_if_newer(manifest, version),
         Err(err) => {
             eprintln!("hestia serve: cannot load the manifest, substituting nothing: {err}");
         }
@@ -603,6 +613,8 @@ pub async fn run(args: &ServeArgs) -> ExitCode {
     // the listeners are bound (below).
     let read_only = Arc::new(AtomicBool::new(args.read_only));
 
+    let families = manifest_families(std::env::var("GITHUB_REF").ok().as_deref());
+
     let store_dir = store.store_dir().clone();
     let root_key = pipeline::root_key(&branch, workflow.as_deref(), &system);
     let pipeline = PipelineContext {
@@ -616,7 +628,8 @@ pub async fn run(args: &ServeArgs) -> ExitCode {
         run_id: std::env::var("GITHUB_RUN_ID")
             .ok()
             .filter(|id| !id.is_empty()),
-        manifest_prefix: MANIFEST_PREFIX.to_string(),
+        manifest_prefix: families.0.to_string(),
+        base_manifest_prefix: families.1.map(str::to_string),
         pack_target_size: pipeline::PACK_TARGET_SIZE,
         read_only: read_only.clone(),
         // Replaced by Daemon::bind with the daemon's shared ManifestStore.
@@ -682,7 +695,7 @@ pub async fn run(args: &ServeArgs) -> ExitCode {
             let http = http.clone();
             let manifest_store = manifest_store.clone();
             Box::pin(async move {
-                load_published_manifest(&twirp, &http, &manifest_store).await;
+                load_published_manifest(&twirp, &http, &manifest_store, families).await;
             })
         })
     });
@@ -708,7 +721,7 @@ pub async fn run(args: &ServeArgs) -> ExitCode {
                 let twirp = twirp.clone();
                 let http = http.clone();
                 let manifest_store = manifest_store.clone();
-                async move { load_published_manifest(&twirp, &http, &manifest_store).await }
+                async move { load_published_manifest(&twirp, &http, &manifest_store, families).await }
             };
             wait_for_manifest_version(&manifest_store, min_version, reload).await;
             let _ = manifest_ready_tx.send(true);
@@ -865,5 +878,13 @@ mod tests {
         assert!(!is_transient_accept_error(
             &std::io::Error::from_raw_os_error(libc::EBADF)
         ));
+    }
+    #[test]
+    fn pull_requests_write_manifests_of_their_own() {
+        assert_eq!(
+            manifest_families(Some("refs/pull/7/merge")),
+            ("m3pr", Some("m3"))
+        );
+        assert_eq!(manifest_families(Some("refs/heads/main")), ("m3", None));
     }
 }

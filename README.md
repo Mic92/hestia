@@ -317,10 +317,11 @@ rebuilt.
   workflows of the repo (including `actions/cache` users). GitHub evicts
   least-recently-used entries under pressure and after 7 days idle. Hestia
   treats the cache as lossy: evicted paths are rebuilt and re-pushed.
-* **Branch scoping.** PR builds read the default branch's cache but write
-  only their own scope; GitHub enforces this server-side and it cannot be
-  disabled. The shared cache therefore only grows when the default branch
-  builds, and main does one full rebuild of changed paths after every merge.
+* **Branch scoping.** PR builds read the default branch's cache, including
+  what it adds later, and their own earlier builds, but write only their own
+  scope; GitHub enforces this server-side and it cannot be disabled. The
+  shared cache therefore only grows when the default branch builds, and main
+  does one full rebuild of changed paths after every merge.
   Run GC on the default branch only.
 * **CI-only.** The cache API is unreachable from outside GitHub Actions;
   hestia cannot serve developer machines. Use cachix/attic for that.
