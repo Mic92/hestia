@@ -43,10 +43,10 @@ use futures_util::{StreamExt as _, TryStreamExt as _};
 /// orphaned packs age out through GC and eviction.
 pub const MANIFEST_PREFIX: &str = "m3";
 
-/// SaveMutable family of pull requests. GitHub looks in a run's own scope
-/// first, so a PR's `m3#` entry would hide every later one of the default
-/// branch.
-pub const PR_MANIFEST_PREFIX: &str = "m3pr";
+/// SaveMutable family of every ref but the default branch. GitHub looks in
+/// a run's own scope first, so their `m3#` entry would hide every later one
+/// of the default branch.
+pub const BRANCH_MANIFEST_PREFIX: &str = "m3b";
 
 /// Compressed bytes per pack before a new pack is started.
 pub const PACK_TARGET_SIZE: u64 = 64 * 1024 * 1024;
@@ -269,7 +269,7 @@ pub struct PipelineContext {
     /// scenarios).
     pub manifest_prefix: String,
     /// Family that is read as well but never written: the default branch's
-    /// in a pull request.
+    /// on every other ref.
     pub base_manifest_prefix: Option<String>,
     /// Compressed bytes per pack ([`PACK_TARGET_SIZE`] in production; tests
     /// use small values to exercise pack splitting).

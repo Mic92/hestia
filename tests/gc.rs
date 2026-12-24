@@ -16,7 +16,7 @@ use hestia::gc::{GcPolicy, RepackOutput, SECS_PER_DAY, SECS_PER_HOUR, TIER_STABL
 use hestia::gha::Error as GhaError;
 use hestia::gha::savemutable::SaveMutable;
 use hestia::manifest::{FileSystemObject, Manifest, PackHash};
-use hestia::pipeline::{MANIFEST_PREFIX, PR_MANIFEST_PREFIX};
+use hestia::pipeline::{BRANCH_MANIFEST_PREFIX, MANIFEST_PREFIX};
 
 use support::fake_gha::FakeGha;
 use support::sim::{SimCache, SimPath, last_accessed, one_byte_reads};
@@ -1117,36 +1117,38 @@ async fn stale_drain_resurrecting_dropped_path_keeps_its_pack() {
 }
 
 #[tokio::test]
-async fn gc_leaves_pull_requests_their_packs() {
+async fn gc_leaves_other_refs_their_packs() {
     timed(async {
-        let fake = FakeGha::start().await;
-        let http = client();
-        let sim = SimCache::new(&fake, &http);
-        let app = [SimPath::new("app", 1, 40_000)];
-        let changed = [SimPath::new("changed-app", 2, 40_000)];
+        for other_ref in ["refs/pull/7/merge", "refs/heads/feature"] {
+            let fake = FakeGha::start().await;
+            let http = client();
+            let sim = SimCache::new(&fake, &http);
+            let app = [SimPath::new("app", 1, 40_000)];
+            let changed = [SimPath::new("changed-app", 2, 40_000)];
 
-        fake.set_clock(T0);
-        sim.push("main", &app, &app, T0).await;
-        fake.set_ref("refs/pull/7/merge");
-        let packs = sim.stored_pack_keys().await;
-        sim.push("7/merge", &changed, &changed, T0).await;
-        for _ in 0..2 {
-            SaveMutable::new(&sim.twirp, &sim.http, PR_MANIFEST_PREFIX)
-                .save(|_| Ok(Vec::new()))
-                .await
-                .unwrap();
+            fake.set_clock(T0);
+            sim.push("main", &app, &app, T0).await;
+            fake.set_ref(other_ref);
+            let packs = sim.stored_pack_keys().await;
+            sim.push("7/merge", &changed, &changed, T0).await;
+            for _ in 0..2 {
+                SaveMutable::new(&sim.twirp, &sim.http, BRANCH_MANIFEST_PREFIX)
+                    .save(|_| Ok(Vec::new()))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(sim.stored_pack_keys().await.len(), packs.len() + 1);
+
+            fake.set_ref("refs/heads/main");
+            let now = T0 + 2 * DAY;
+            fake.set_clock(now);
+            sim.gc(GcPolicy::default()).run(false, now).await.unwrap();
+
+            assert_eq!(sim.stored_pack_keys().await.len(), packs.len() + 1);
+            let manifests = sim.rest.list_caches("m3b#").await.unwrap();
+            let keys: Vec<&str> = manifests.iter().map(|entry| entry.key.as_str()).collect();
+            assert_eq!(keys, ["m3b#2"]);
         }
-        assert_eq!(sim.stored_pack_keys().await.len(), packs.len() + 1);
-
-        fake.set_ref("refs/heads/main");
-        let now = T0 + 2 * DAY;
-        fake.set_clock(now);
-        sim.gc(GcPolicy::default()).run(false, now).await.unwrap();
-
-        assert_eq!(sim.stored_pack_keys().await.len(), packs.len() + 1);
-        let manifests = sim.rest.list_caches("m3pr#").await.unwrap();
-        let keys: Vec<&str> = manifests.iter().map(|entry| entry.key.as_str()).collect();
-        assert_eq!(keys, ["m3pr#2"]);
     })
     .await;
 }

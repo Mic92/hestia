@@ -70,6 +70,8 @@ Always exits 0 (a failing post-build-hook would fail the build).
 | `GITHUB_REPOSITORY` | gc | `owner/repo`, set automatically in workflows. |
 | `GITHUB_API_URL` | gc | REST API base URL (override for GHES). |
 | `GITHUB_REF_NAME` | serve | Default for `--branch`. |
+| `GITHUB_REF` | serve | Any ref but the default branch keeps manifests of its own (`m3b#`). |
+| `GITHUB_EVENT_PATH` | serve, gc | Event payload, which names the default branch. |
 | `GITHUB_WORKFLOW_REF` | serve | Its file name (e.g. `ci.yml`) is the default for `--workflow`. |
 | `GITHUB_RUN_ID` | serve | Roots written by the same workflow run merge by union (matrix legs); different runs replace each other's root. |
 | `HESTIA_LISTEN` | prefetch | Address exported by the action for the running Hestia server. |

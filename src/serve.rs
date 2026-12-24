@@ -50,7 +50,7 @@ use crate::cli::ServeArgs;
 use crate::gha::twirp::TwirpClient;
 use crate::pathinfo::StoreDatabase;
 use crate::pipeline::{
-    self, AccessLog, MANIFEST_PREFIX, PR_MANIFEST_PREFIX, PipelineContext, now_unix,
+    self, AccessLog, BRANCH_MANIFEST_PREFIX, MANIFEST_PREFIX, PipelineContext, now_unix,
 };
 use crate::protocol::{DrainStats, Request, Response, encode_line};
 use crate::substituter::{ManifestStore, Substituter, verify_packs};
@@ -421,12 +421,16 @@ impl Daemon {
 }
 
 /// The manifest family that a run on `git_ref` writes, and one that it only
-/// reads.
-fn manifest_families(git_ref: Option<&str>) -> (&'static str, Option<&'static str>) {
-    if git_ref.is_some_and(|git_ref| git_ref.starts_with("refs/pull/")) {
-        (PR_MANIFEST_PREFIX, Some(MANIFEST_PREFIX))
-    } else {
-        (MANIFEST_PREFIX, None)
+/// reads. Every ref but the default branch has a cache scope of its own.
+fn manifest_families(
+    git_ref: Option<&str>,
+    default_ref: Option<&str>,
+) -> (&'static str, Option<&'static str>) {
+    match (git_ref, default_ref) {
+        (Some(git_ref), Some(default_ref)) if git_ref != default_ref => {
+            (BRANCH_MANIFEST_PREFIX, Some(MANIFEST_PREFIX))
+        }
+        _ => (MANIFEST_PREFIX, None),
     }
 }
 
@@ -613,7 +617,10 @@ pub async fn run(args: &ServeArgs) -> ExitCode {
     // the listeners are bound (below).
     let read_only = Arc::new(AtomicBool::new(args.read_only));
 
-    let families = manifest_families(std::env::var("GITHUB_REF").ok().as_deref());
+    let families = manifest_families(
+        std::env::var("GITHUB_REF").ok().as_deref(),
+        crate::gha::default_ref().as_deref(),
+    );
 
     let store_dir = store.store_dir().clone();
     let root_key = pipeline::root_key(&branch, workflow.as_deref(), &system);
@@ -879,12 +886,24 @@ mod tests {
             &std::io::Error::from_raw_os_error(libc::EBADF)
         ));
     }
+
     #[test]
-    fn pull_requests_write_manifests_of_their_own() {
-        assert_eq!(
-            manifest_families(Some("refs/pull/7/merge")),
-            ("m3pr", Some("m3"))
-        );
-        assert_eq!(manifest_families(Some("refs/heads/main")), ("m3", None));
+    fn only_the_default_branch_writes_the_shared_manifests() {
+        let main = Some("refs/heads/main");
+        for other in [
+            "refs/pull/7/merge",
+            "refs/heads/feature",
+            "refs/heads/gh-readonly-queue/main/pr-7-0123abc",
+            "refs/tags/v1.0.0",
+        ] {
+            assert_eq!(
+                manifest_families(Some(other), main),
+                ("m3b", Some("m3")),
+                "{other}"
+            );
+        }
+        assert_eq!(manifest_families(main, main), ("m3", None));
+        // Outside GitHub Actions there are no scopes.
+        assert_eq!(manifest_families(None, None), ("m3", None));
     }
 }

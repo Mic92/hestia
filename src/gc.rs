@@ -51,7 +51,7 @@ use crate::gha::{Error as GhaError, blob};
 use crate::manifest::{
     Blake3Pack, ChunkHash, ChunkLocation, FileSystemObject, Manifest, PackHash, PackInfo, PathHash,
 };
-use crate::pipeline::{MANIFEST_PREFIX, PR_MANIFEST_PREFIX, now_unix, upload_pack};
+use crate::pipeline::{BRANCH_MANIFEST_PREFIX, MANIFEST_PREFIX, now_unix, upload_pack};
 
 pub const SECS_PER_HOUR: u64 = 3_600;
 pub const SECS_PER_DAY: u64 = 86_400;
@@ -760,12 +760,26 @@ pub struct GcContext {
     /// SaveMutable family prefix (always [`MANIFEST_PREFIX`] in production;
     /// tests use distinct prefixes).
     pub manifest_prefix: String,
+    /// Default branch ref. GC only judges entries on it; `None` judges
+    /// every ref.
+    pub default_ref: Option<String>,
     pub policy: GcPolicy,
 }
 
 impl GcContext {
     fn save_mutable(&self) -> SaveMutable<'_> {
         SaveMutable::new(&self.twirp, &self.http, &self.manifest_prefix)
+    }
+
+    /// Whether `entry` is GC's to judge: same cache version, on the default
+    /// branch. GC cannot read other refs' manifests, so it cannot tell which
+    /// of their packs are live. GitHub evicts those.
+    fn judges(&self, entry: &CacheEntry) -> bool {
+        entry.version == self.twirp.version()
+            && self
+                .default_ref
+                .as_ref()
+                .is_none_or(|default_ref| entry.ref_name == *default_ref)
     }
 
     /// Load the current manifest, or an empty one if none exists yet.
@@ -808,17 +822,14 @@ impl GcContext {
     /// namespace. The listing is prefix-based and version-blind, so it
     /// also returns same-key entries of other namespaces (salted runs,
     /// foreign workflows): not ours to delete as orphans, and they must
-    /// not mask an eviction of our own entry during reconcile. Neither are
-    /// the packs of pull requests, whose manifests GC has no access to:
-    /// GitHub evicts them.
+    /// not mask an eviction of our own entry during reconcile.
     pub async fn observe_packs(&self) -> Result<Vec<PackObservation>, Error> {
         Ok(self
             .rest
             .list_caches("pack-")
             .await?
             .iter()
-            .filter(|entry| entry.version == self.twirp.version())
-            .filter(|entry| !entry.ref_name.starts_with("refs/pull/"))
+            .filter(|entry| self.judges(entry))
             .map(PackObservation::from_entry)
             .collect())
     }
@@ -1164,7 +1175,7 @@ impl GcContext {
     /// commit leaves one dead entry behind forever.
     pub async fn cleanup_manifests(&self, now: u64) -> Result<usize, Error> {
         let mut deleted = 0;
-        for prefix in [&self.manifest_prefix, PR_MANIFEST_PREFIX] {
+        for prefix in [&self.manifest_prefix, BRANCH_MANIFEST_PREFIX] {
             deleted += self.cleanup_family(prefix, now).await?;
         }
         Ok(deleted)
@@ -1294,6 +1305,7 @@ pub async fn run(args: &GcArgs) -> ExitCode {
         rest,
         http,
         manifest_prefix: MANIFEST_PREFIX.to_string(),
+        default_ref: crate::gha::default_ref(),
         policy: GcPolicy {
             path_grace: args.grace * SECS_PER_DAY,
             push_ttl: args.push_ttl * SECS_PER_DAY,

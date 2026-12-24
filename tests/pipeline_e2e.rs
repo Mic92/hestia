@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 
 use hestia::manifest::PathHash;
 use hestia::pathinfo::StoreDatabase;
-use hestia::pipeline::{AccessLog, MANIFEST_PREFIX, PR_MANIFEST_PREFIX, PipelineContext, now_unix};
+use hestia::pipeline::{
+    AccessLog, BRANCH_MANIFEST_PREFIX, MANIFEST_PREFIX, PipelineContext, now_unix,
+};
 use hestia::upstream::UpstreamFilter;
 
 use support::common::{
@@ -762,7 +764,7 @@ async fn pull_request_reads_later_builds_of_main() {
     let http = reqwest::Client::new();
     let main = context(&fake, &http, store.database());
     let pull_request = PipelineContext {
-        manifest_prefix: PR_MANIFEST_PREFIX.to_string(),
+        manifest_prefix: BRANCH_MANIFEST_PREFIX.to_string(),
         base_manifest_prefix: Some(MANIFEST_PREFIX.to_string()),
         ..context(&fake, &http, store.database())
     };
