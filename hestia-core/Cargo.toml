@@ -8,7 +8,7 @@ repository = "https://github.com/Mic92/hestia"
 publish = false
 
 [dependencies]
-tokio = { version = "1", features = ["net", "io-util", "time", "sync"] }
+tokio = { version = "1", features = ["net", "io-util", "rt", "time", "sync"] }
 
 # Serialization (manifest = CBOR + zstd)
 serde = { version = "1", features = ["derive"] }
