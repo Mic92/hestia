@@ -12,8 +12,6 @@
 //! store could only cause a path to be skipped (not served), and verifying
 //! would require shipping upstream public keys.
 
-use harmonia_utils_signature::Signature;
-
 /// Key names hestia treats as upstream caches unless configured otherwise.
 pub const DEFAULT_UPSTREAM_KEYS: &[&str] = &["cache.nixos.org-1"];
 
@@ -52,14 +50,14 @@ impl UpstreamFilter {
         }
     }
 
-    /// True if any of `signatures` was made by an upstream key.
-    pub fn is_upstream_signed<'a>(
-        &self,
-        signatures: impl IntoIterator<Item = &'a Signature>,
-    ) -> bool {
-        signatures
-            .into_iter()
-            .any(|signature| self.matches_key(signature.name()))
+    /// True if any of `signatures` (`name:signature`) was made by an upstream
+    /// key.
+    pub fn is_upstream_signed(&self, signatures: &[String]) -> bool {
+        signatures.iter().any(|signature| {
+            signature
+                .split_once(':')
+                .is_some_and(|(name, _)| self.matches_key(name))
+        })
     }
 }
 
@@ -75,37 +73,32 @@ mod tests {
     /// A locally-generated signature (same shape, different key name).
     const LOCAL_SIG: &str = "my-ci-key-1:W9iYjq3JBzNBdhDJK7m+llyRfzYztsbx+301hnv89TsoxPMabUN0GMrtjszZ3dPbVQY54coVB5JQsD7gB4pvAA==";
 
-    fn parse(sig: &str) -> Signature {
-        sig.parse().expect("test signature should parse")
+    fn sigs(signatures: &[&str]) -> Vec<String> {
+        signatures.iter().map(|sig| sig.to_string()).collect()
     }
 
     #[test]
     fn real_cache_nixos_org_signature_is_upstream() {
         let filter = UpstreamFilter::default();
-        let signature = parse(REAL_UPSTREAM_SIG);
-        assert_eq!(signature.name(), "cache.nixos.org-1");
-        assert!(filter.is_upstream_signed([&signature]));
+        assert!(filter.is_upstream_signed(&sigs(&[REAL_UPSTREAM_SIG])));
     }
 
     #[test]
     fn locally_signed_path_is_not_upstream() {
         let filter = UpstreamFilter::default();
-        let signature = parse(LOCAL_SIG);
-        assert!(!filter.is_upstream_signed([&signature]));
+        assert!(!filter.is_upstream_signed(&sigs(&[LOCAL_SIG])));
     }
 
     #[test]
     fn unsigned_path_is_not_upstream() {
         let filter = UpstreamFilter::default();
-        assert!(!filter.is_upstream_signed([]));
+        assert!(!filter.is_upstream_signed(&[]));
     }
 
     #[test]
     fn any_upstream_signature_among_many_is_enough() {
         let filter = UpstreamFilter::default();
-        let local = parse(LOCAL_SIG);
-        let upstream = parse(REAL_UPSTREAM_SIG);
-        assert!(filter.is_upstream_signed([&local, &upstream]));
+        assert!(filter.is_upstream_signed(&sigs(&[LOCAL_SIG, REAL_UPSTREAM_SIG])));
     }
 
     #[test]
@@ -113,8 +106,7 @@ mod tests {
         // "cache.nixos.org-1" must not match a hypothetical
         // "cache.nixos.org-12" key (or vice versa).
         let filter = UpstreamFilter::new(vec!["cache.nixos.org-12".to_string()]);
-        let signature = parse(REAL_UPSTREAM_SIG);
-        assert!(!filter.is_upstream_signed([&signature]));
+        assert!(!filter.is_upstream_signed(&sigs(&[REAL_UPSTREAM_SIG])));
 
         assert!(!UpstreamFilter::default().matches_key("cache.nixos.org-12"));
         assert!(!UpstreamFilter::default().matches_key("cache.nixos.org"));
@@ -123,8 +115,7 @@ mod tests {
     #[test]
     fn empty_filter_skips_nothing() {
         let filter = UpstreamFilter::new(vec![]);
-        let signature = parse(REAL_UPSTREAM_SIG);
-        assert!(!filter.is_upstream_signed([&signature]));
+        assert!(!filter.is_upstream_signed(&sigs(&[REAL_UPSTREAM_SIG])));
     }
 
     #[test]
@@ -142,13 +133,8 @@ mod tests {
     }
 
     #[test]
-    fn signatures_from_nix_path_info_json_parse() {
-        // `nix path-info --json` emits signatures as "name:base64" strings;
-        // harmonia's Signature deserializes both that and the structured
-        // {keyName, sig} form. The filter must work with either source.
-        let json = format!(r#"["{REAL_UPSTREAM_SIG}", "{LOCAL_SIG}"]"#);
-        let signatures: Vec<Signature> = serde_json::from_str(&json).unwrap();
-        assert_eq!(signatures.len(), 2);
+    fn signature_of_an_unknown_kind_counts() {
+        let signatures = sigs(&["cache.nixos.org-1:new:AAAA"]);
         assert!(UpstreamFilter::default().is_upstream_signed(&signatures));
     }
 }

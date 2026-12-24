@@ -15,10 +15,8 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use harmonia_store_db::StoreDb;
+use harmonia_store_db::{StoreDb, ValidPathInfo};
 use harmonia_store_path::StorePath;
-use harmonia_store_path_info::UnkeyedValidPathInfo;
-use harmonia_utils_signature::Signature;
 
 // Re-export so callers can construct custom store dirs without depending on
 // harmonia crates directly.
@@ -49,7 +47,8 @@ pub struct PathInfo {
     /// Content address (nix text form, e.g. `fixed:r:sha256:…`), if the
     /// path is content-addressed.
     pub ca: Option<String>,
-    pub signatures: Vec<Signature>,
+    /// As stored (`name:signature`), because harmonia only parses Ed25519.
+    pub signatures: Vec<String>,
 }
 
 impl PathInfo {
@@ -70,7 +69,8 @@ pub enum Lookup {
     Malformed { reason: String },
 }
 
-fn convert(path: StorePath, info: UnkeyedValidPathInfo) -> PathInfo {
+fn convert(record: ValidPathInfo) -> PathInfo {
+    let info = record.info;
     PathInfo {
         nar_hash: Hash32(
             info.nar_hash
@@ -82,8 +82,13 @@ fn convert(path: StorePath, info: UnkeyedValidPathInfo) -> PathInfo {
         references: info.references.into_iter().collect(),
         deriver: info.deriver,
         ca: info.ca.map(|ca| ca.to_string()),
-        signatures: info.signatures.into_iter().collect(),
-        store_path: path,
+        signatures: record
+            .sigs
+            .iter()
+            .flat_map(|sigs| sigs.split_whitespace())
+            .map(str::to_owned)
+            .collect(),
+        store_path: record.path,
     }
 }
 
@@ -221,7 +226,7 @@ impl StoreDatabase {
             }
         };
         match db.query_path_info(&self.store_dir, &parsed) {
-            Ok(Some(record)) => Ok(Lookup::Found(Box::new(convert(record.path, record.info)))),
+            Ok(Some(record)) => Ok(Lookup::Found(Box::new(convert(record)))),
             Ok(None) => Ok(Lookup::Unknown),
             // An error would fail this drain and every later one.
             Err(harmonia_store_db::Error::InvalidStorePath(reason)) => {
@@ -312,6 +317,18 @@ mod tests {
 
     fn node(n: u8) -> String {
         format!("/nix/store/{}-n{n}", n.to_string().repeat(32))
+    }
+
+    #[test]
+    fn signatures_of_unknown_kinds_are_kept() {
+        let (_dir, db, store) = database_with(1, &[]);
+        db.connection()
+            .execute("update ValidPaths set sigs = 'a-1:AAAA b-1:new:BBBB'", ())
+            .unwrap();
+        let Lookup::Found(info) = store.query(&node(0)).unwrap() else {
+            panic!("registered path must be found");
+        };
+        assert_eq!(info.signatures, ["a-1:AAAA", "b-1:new:BBBB"]);
     }
 
     #[test]

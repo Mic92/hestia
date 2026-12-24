@@ -156,7 +156,7 @@ fn scratch_store_fake_upstream_signature_is_filtered() {
         panic!("signed path must be found");
     };
     assert_eq!(signed_info.signatures.len(), 1);
-    assert_eq!(signed_info.signatures[0].name(), "cache.nixos.org-1");
+    assert!(signed_info.signatures[0].starts_with("cache.nixos.org-1:"));
     assert!(
         filter.is_upstream_signed(&signed_info.signatures),
         "path signed with the upstream key name must be filtered"
@@ -280,7 +280,11 @@ fn system_database_matches_nix_path_info_json() {
                 .collect()
         })
         .unwrap_or_default();
-    let actual_sigs: Vec<&str> = info.signatures.iter().map(|sig| sig.name()).collect();
+    let actual_sigs: Vec<&str> = info
+        .signatures
+        .iter()
+        .map(|sig| sig.split_once(':').unwrap().0)
+        .collect();
     assert_eq!(actual_sigs, expected_sigs, "signature key names mismatch");
 }
 
