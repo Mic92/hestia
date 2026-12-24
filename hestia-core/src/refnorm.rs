@@ -14,6 +14,7 @@
 //! identical indices from the same list.
 
 use aho_corasick::{AhoCorasick, MatchKind};
+#[cfg(test)]
 use bytes::Bytes;
 
 use crate::manifest::{Rewrite, StorePath};
@@ -24,14 +25,6 @@ pub const HASH_LEN: usize = 32;
 /// Written over a reference occurrence; the value is irrelevant (the
 /// position table restores the real bytes), zeros compress best.
 const SENTINEL: [u8; HASH_LEN] = [0u8; HASH_LEN];
-
-/// Write the sentinel over each scanned occurrence.
-fn overwrite_with_sentinel(data: &mut [u8], rewrites: &[Rewrite]) {
-    for rewrite in rewrites {
-        let offset = rewrite.offset as usize;
-        data[offset..offset + HASH_LEN].copy_from_slice(&SENTINEL);
-    }
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -49,7 +42,7 @@ pub enum Error {
 #[derive(Debug, Clone)]
 pub struct RefTable {
     hashes: Vec<[u8; HASH_LEN]>,
-    /// Aho-Corasick automaton over the hashes, built on first `normalize`:
+    /// Aho-Corasick automaton over the hashes, built on first use:
     /// only the write side scans, and the read side (`restore`) builds a
     /// RefTable per served path, so paying the build cost there would be
     /// pure waste.
@@ -81,12 +74,21 @@ impl RefTable {
         self.hashes.is_empty()
     }
 
-    /// Find every reference-hash occurrence. Offsets index the file
-    /// content; the sentinel is hash-length, so offsets are identical in
-    /// original and normalized bytes.
-    fn scan(&self, data: &[u8]) -> Vec<Rewrite> {
+    /// Replace the reference hashes in one segment of a file with the
+    /// sentinel and append their positions to `rewrites`.
+    ///
+    /// `data` is the segment of `len` bytes at `offset`, plus the next
+    /// `HASH_LEN - 1` bytes of the file, to find a hash across the seam.
+    /// Start the next segment with those bytes as this call leaves them.
+    pub fn normalize_segment(
+        &self,
+        data: &mut [u8],
+        offset: u64,
+        len: usize,
+        rewrites: &mut Vec<Rewrite>,
+    ) {
         if self.hashes.is_empty() {
-            return Vec::new();
+            return;
         }
         let scanner = self.scanner.get_or_init(|| {
             // All patterns are hash-length, so LeftmostLongest yields the
@@ -97,41 +99,39 @@ impl RefTable {
                 .build(&self.hashes)
                 .expect("aho-corasick build over fixed-length hashes")
         });
-        scanner
-            .find_iter(data)
-            .map(|m| Rewrite {
-                offset: m.start() as u64,
-                ref_index: m.pattern().as_u32(),
-            })
-            .collect()
-    }
-
-    /// Replace every reference-hash occurrence with the sentinel, returning
-    /// the normalized bytes and the position table to restore them.
-    ///
-    /// Reference-free files (empty table or no occurrences) are returned as
-    /// a cheap clone of `data`, so mmap-backed file bytes stay zero-copy.
-    pub fn normalize(&self, data: &Bytes) -> (Bytes, Vec<Rewrite>) {
-        let rewrites = self.scan(data);
-        if rewrites.is_empty() {
-            return (data.clone(), rewrites);
+        // Matches do not overlap, also not across segments.
+        let start = rewrites.last().map_or(0, |last| {
+            (last.offset + HASH_LEN as u64).saturating_sub(offset) as usize
+        });
+        let known = rewrites.len();
+        rewrites.extend(
+            scanner
+                .find_iter(&data[start..])
+                .map(|m| (start + m.start(), m.pattern().as_u32()))
+                .take_while(|(position, _)| *position < len)
+                .map(|(position, ref_index)| Rewrite {
+                    offset: offset + position as u64,
+                    ref_index,
+                }),
+        );
+        for rewrite in &rewrites[known..] {
+            let position = (rewrite.offset - offset) as usize;
+            data[position..position + HASH_LEN].copy_from_slice(&SENTINEL);
         }
-        let mut out = data.to_vec();
-        overwrite_with_sentinel(&mut out, &rewrites);
-        (Bytes::from(out), rewrites)
     }
 
-    /// [`Self::normalize`] operating on a mutable buffer the caller owns
-    /// (e.g. a copy-on-write mapping): occurrences are overwritten in
-    /// place, so only the touched pages cost memory.
-    pub fn normalize_in_place(&self, data: &mut [u8]) -> Vec<Rewrite> {
-        let rewrites = self.scan(data);
-        overwrite_with_sentinel(data, &rewrites);
-        rewrites
+    /// [`Self::normalize_segment`] for content that is in memory as a whole.
+    #[cfg(test)]
+    pub fn normalize(&self, data: &[u8]) -> (Bytes, Vec<Rewrite>) {
+        let mut data = data.to_vec();
+        let len = data.len();
+        let mut rewrites = Vec::new();
+        self.normalize_segment(&mut data, 0, len, &mut rewrites);
+        (Bytes::from(data), rewrites)
     }
 
-    /// Undo [`Self::normalize`]: copy each recorded reference hash back into
-    /// the concatenated (normalized) file content.
+    /// Undo [`Self::normalize_segment`]: copy each recorded reference hash
+    /// back into the concatenated (normalized) file content.
     pub fn restore(&self, data: &mut [u8], rewrites: &[Rewrite]) -> Result<(), Error> {
         for rewrite in rewrites {
             let index = rewrite.ref_index as usize;
@@ -224,12 +224,6 @@ mod tests {
         let mut restored = normalized.to_vec();
         table.restore(&mut restored, &rewrites).unwrap();
         assert_eq!(restored, content);
-
-        // In-place normalization must produce identical output.
-        let mut in_place = content.to_vec();
-        let in_place_rewrites = table.normalize_in_place(&mut in_place);
-        assert_eq!(in_place, normalized);
-        assert_eq!(in_place_rewrites, rewrites);
     }
 
     #[test]
@@ -282,18 +276,35 @@ mod tests {
     }
 
     #[test]
-    fn reference_free_content_is_not_copied() {
-        // Files without any occurrence must share the input buffer (cheap
-        // Bytes clone), so mmap-backed large files stay zero-copy.
-        let table = RefTable::new(&[store_path(GLIBC_A, "glibc")]);
-        let data = Bytes::from(vec![b'x'; 256 * 1024]);
-        let (normalized, rewrites) = table.normalize(&data);
-        assert!(rewrites.is_empty());
-        assert_eq!(
-            normalized.as_ptr(),
-            data.as_ptr(),
-            "expected a zero-copy clone"
+    fn segments_normalize_like_the_whole_file() {
+        // SHIFTED begins with the end of GLIBC_A, so which of the two is
+        // found depends on where the previous match ended.
+        const SHIFTED: &str = "7dfmy9cjm9c0d71ygfwbmy1xjlbj1v02";
+        let table = RefTable::new(&[store_path(GLIBC_A, "glibc"), store_path(SHIFTED, "shifted")]);
+        let content = format!(
+            "abc{GLIBC_A}{GLIBC_A}xy{SHIFTED}{}z{GLIBC_A}",
+            &GLIBC_A[21..]
         );
+        let content = content.as_bytes();
+        let (expected, expected_rewrites) = table.normalize(content);
+        assert!(expected_rewrites.len() >= 4);
+
+        for segment in 1..=content.len() {
+            let mut normalized = Vec::new();
+            let mut rewrites = Vec::new();
+            let mut ahead: Vec<u8> = Vec::new();
+            for offset in (0..content.len()).step_by(segment) {
+                let len = segment.min(content.len() - offset);
+                let end = (offset + len + HASH_LEN - 1).min(content.len());
+                let mut data = std::mem::take(&mut ahead);
+                data.extend_from_slice(&content[offset + data.len()..end]);
+                table.normalize_segment(&mut data, offset as u64, len, &mut rewrites);
+                ahead = data.split_off(len);
+                normalized.extend(data);
+            }
+            assert_eq!(normalized, expected, "segments of {segment}");
+            assert_eq!(rewrites, expected_rewrites, "segments of {segment}");
+        }
     }
 
     #[test]

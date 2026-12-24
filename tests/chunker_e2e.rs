@@ -247,6 +247,30 @@ async fn nar_hash_matches_nix_path_info_for_real_store_path() {
 }
 
 #[tokio::test]
+async fn files_whose_names_differ_in_case_keep_their_contents() {
+    // How Nix restores Dir/lib, Foo, dir/lib and foo on a case-insensitive
+    // disk. On macOS the dumper reports the names without the suffix, which
+    // then open the file next to them.
+    let dir = tempfile::tempdir().unwrap();
+    let names = [
+        "Dir/lib",
+        "Foo",
+        "dir~nix~case~hack~1/lib",
+        "foo~nix~case~hack~1",
+    ];
+    for (fill, name) in (1u8..).zip(names) {
+        let file = dir.path().join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, vec![fill; 300_000]).unwrap();
+    }
+    let chunked = chunk_path(dir.path(), &RefTable::new(&[])).await.unwrap();
+    assert_eq!(
+        (chunked.nar_hash, chunked.nar_size),
+        chunker::nar_hash_and_size(dir.path()).await.unwrap()
+    );
+}
+
+#[tokio::test]
 async fn nar_hash_from_chunks_matches_nix_for_real_store_path() {
     // The write-pipeline integrity check: the NAR hash computed from the
     // chunked representation (tree + chunk data, no second disk walk) must
