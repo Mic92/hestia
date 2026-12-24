@@ -212,11 +212,25 @@ impl ManifestStore {
     /// served one. Used by the startup load, which runs concurrently with
     /// the daemon: a drain may commit (and publish) a newer manifest before
     /// the initial load finishes, and that newer version must win.
+    ///
+    /// A load of the served version is merged in: other refs also read the
+    /// default branch's manifest, which changes without their own version
+    /// changing, and two such loads cannot be ordered. If the merge adds
+    /// nothing, the view and its evicted-pack marks are kept.
     pub fn set_version_if_newer(&self, manifest: Manifest, version: u64) {
         let mut inner = self.inner.write().expect("manifest lock poisoned");
-        if version > inner.version {
-            *inner = Arc::new(ManifestView::new(manifest, version));
-        }
+        let manifest = match version.cmp(&inner.version) {
+            std::cmp::Ordering::Less => return,
+            std::cmp::Ordering::Greater => manifest,
+            std::cmp::Ordering::Equal => {
+                let merged = inner.manifest.clone().merge(manifest);
+                if merged == inner.manifest {
+                    return;
+                }
+                merged
+            }
+        };
+        *inner = Arc::new(ManifestView::new(manifest, version));
     }
 
     /// The served manifest and its version (clone; manifests are small).
@@ -1247,6 +1261,40 @@ mod tests {
             Some(&test_path_hash(1))
         );
         assert_eq!(view.by_nar_hash.get(&Hash32::digest([99])), None);
+    }
+
+    #[test]
+    fn loads_of_the_served_version_only_add_paths() {
+        let manifest = |seeds: &[u8]| {
+            let mut manifest = Manifest::new();
+            for seed in seeds {
+                manifest
+                    .paths
+                    .insert(test_path_hash(*seed), test_entry(*seed));
+            }
+            manifest
+        };
+        let paths = |store: &ManifestStore| -> Vec<PathHash> {
+            store.view().manifest.paths.keys().copied().collect()
+        };
+        let store = ManifestStore::new();
+        store.set_version_if_newer(manifest(&[1, 2]), 1);
+
+        // No change keeps the view, and with it the evicted-pack marks.
+        let view = store.view();
+        store.set_version_if_newer(manifest(&[1, 2]), 1);
+        assert!(Arc::ptr_eq(&view, &store.view()));
+
+        // A slower load with an older default-branch manifest removes
+        // nothing.
+        store.set_version_if_newer(manifest(&[1]), 1);
+        assert_eq!(paths(&store), [1, 2].map(test_path_hash));
+
+        store.set_version_if_newer(manifest(&[3]), 1);
+        assert_eq!(paths(&store), [1, 2, 3].map(test_path_hash));
+
+        store.set_version_if_newer(manifest(&[4]), 0);
+        assert_eq!(paths(&store), [1, 2, 3].map(test_path_hash));
     }
 
     #[tokio::test(start_paused = true)]

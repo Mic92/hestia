@@ -430,7 +430,7 @@ async fn rest_list_pagination_and_delete() {
     assert_eq!(everything.len(), 6);
 
     // Delete one pack; it disappears from list and Twirp lookups.
-    let deleted = rest.delete_by_key("pack-03").await.unwrap();
+    let deleted = rest.delete_by_key("pack-03", None).await.unwrap();
     assert_eq!(deleted.len(), 1);
     assert_eq!(deleted[0].key, "pack-03");
 
@@ -442,7 +442,7 @@ async fn rest_list_pagination_and_delete() {
     );
 
     // Deleting a non-existent key is idempotent (empty result, no error).
-    let deleted = rest.delete_by_key("pack-03").await.unwrap();
+    let deleted = rest.delete_by_key("pack-03", None).await.unwrap();
     assert!(deleted.is_empty());
 }
 

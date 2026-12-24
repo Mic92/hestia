@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 
 use hestia::manifest::PathHash;
 use hestia::pathinfo::StoreDatabase;
-use hestia::pipeline::{AccessLog, PipelineContext, now_unix};
+use hestia::pipeline::{
+    AccessLog, BRANCH_MANIFEST_PREFIX, MANIFEST_PREFIX, PipelineContext, now_unix,
+};
 use hestia::upstream::UpstreamFilter;
 
 use support::common::{
@@ -747,4 +749,42 @@ async fn write_probe_detects_a_read_only_token() {
         !read_only.twirp(&http).probe_writable().await.unwrap(),
         "a write-denying backend must probe as read-only"
     );
+}
+
+#[tokio::test]
+async fn pull_request_reads_later_builds_of_main() {
+    let Some(store) = ScratchStore::create() else {
+        return;
+    };
+    let before = store.add_fixture("main-before", 21);
+    let own = store.add_fixture("pull-request", 22);
+    let after = store.add_fixture("main-after", 23);
+
+    let fake = FakeGha::start().await;
+    let http = reqwest::Client::new();
+    let main = context(&fake, &http, store.database());
+    let pull_request = PipelineContext {
+        manifest_prefix: BRANCH_MANIFEST_PREFIX.to_string(),
+        base_manifest_prefix: Some(MANIFEST_PREFIX.to_string()),
+        ..context(&fake, &http, store.database())
+    };
+    let run = async |ctx: &PipelineContext, git_ref, paths: &[&Path]| {
+        fake.set_ref(git_ref);
+        let paths = to_path_set(paths);
+        ctx.run(paths, BTreeSet::new(), now_unix()).await.unwrap()
+    };
+
+    run(&main, "refs/heads/main", &[&before]).await;
+    let stats = run(&pull_request, "refs/pull/7/merge", &[&before, &own]).await;
+    assert_eq!((stats.pushed, stats.skipped_existing), (1, 1));
+    run(&main, "refs/heads/main", &[&after]).await;
+
+    fake.set_ref("refs/pull/7/merge");
+    let manifest = pull_request.load_manifest().await.unwrap();
+    for path in [&before, &own, &after] {
+        assert!(manifest.paths.contains_key(&path_hash_of(path)), "{path:?}");
+    }
+    fake.set_ref("refs/heads/main");
+    let manifest = main.load_manifest().await.unwrap();
+    assert!(!manifest.paths.contains_key(&path_hash_of(&own)));
 }

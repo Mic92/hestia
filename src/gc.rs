@@ -51,7 +51,7 @@ use crate::gha::{Error as GhaError, blob};
 use crate::manifest::{
     Blake3Pack, ChunkHash, ChunkLocation, FileSystemObject, Manifest, PackHash, PackInfo, PathHash,
 };
-use crate::pipeline::{MANIFEST_PREFIX, now_unix, upload_pack};
+use crate::pipeline::{BRANCH_MANIFEST_PREFIX, MANIFEST_PREFIX, now_unix, upload_pack};
 
 pub const SECS_PER_HOUR: u64 = 3_600;
 pub const SECS_PER_DAY: u64 = 86_400;
@@ -760,12 +760,26 @@ pub struct GcContext {
     /// SaveMutable family prefix (always [`MANIFEST_PREFIX`] in production;
     /// tests use distinct prefixes).
     pub manifest_prefix: String,
+    /// Default branch ref. GC only judges entries on it; `None` judges
+    /// every ref.
+    pub default_ref: Option<String>,
     pub policy: GcPolicy,
 }
 
 impl GcContext {
     fn save_mutable(&self) -> SaveMutable<'_> {
         SaveMutable::new(&self.twirp, &self.http, &self.manifest_prefix)
+    }
+
+    /// Whether `entry` is GC's to judge: same cache version, on the default
+    /// branch. GC cannot read other refs' manifests, so it cannot tell which
+    /// of their packs are live. GitHub evicts those.
+    fn judges(&self, entry: &CacheEntry) -> bool {
+        entry.version == self.twirp.version()
+            && self
+                .default_ref
+                .as_ref()
+                .is_none_or(|default_ref| entry.ref_name == *default_ref)
     }
 
     /// Load the current manifest, or an empty one if none exists yet.
@@ -794,7 +808,7 @@ impl GcContext {
                     .list_caches(&prefix)
                     .await?
                     .iter()
-                    .filter(|entry| entry.version == self.twirp.version())
+                    .filter(|entry| self.judges(entry))
                     .count();
                 if versions > 0 {
                     return Err(Error::ManifestLookupInconsistent(versions));
@@ -815,7 +829,7 @@ impl GcContext {
             .list_caches("pack-")
             .await?
             .iter()
-            .filter(|entry| entry.version == self.twirp.version())
+            .filter(|entry| self.judges(entry))
             .map(PackObservation::from_entry)
             .collect())
     }
@@ -1133,7 +1147,7 @@ impl GcContext {
         for pack in packs {
             if !self
                 .rest
-                .delete_by_key(&pack_cache_key(pack))
+                .delete_by_key(&pack_cache_key(pack), self.default_ref.as_deref())
                 .await?
                 .is_empty()
             {
@@ -1149,7 +1163,12 @@ impl GcContext {
     pub async fn delete_orphans(&self, keys: &BTreeSet<String>) -> Result<usize, Error> {
         let mut deleted = 0;
         for key in keys {
-            if !self.rest.delete_by_key(key).await?.is_empty() {
+            if !self
+                .rest
+                .delete_by_key(key, self.default_ref.as_deref())
+                .await?
+                .is_empty()
+            {
                 deleted += 1;
             }
         }
@@ -1160,7 +1179,25 @@ impl GcContext {
     /// `K < newest` within each ref). Without this, every drain and GC
     /// commit leaves one dead entry behind forever.
     pub async fn cleanup_manifests(&self, now: u64) -> Result<usize, Error> {
-        let prefix = format!("{}#", self.manifest_prefix);
+        let mut deleted = 0;
+        for prefix in [&self.manifest_prefix, BRANCH_MANIFEST_PREFIX] {
+            deleted += self.cleanup_family(prefix, now).await?;
+        }
+        Ok(deleted)
+    }
+
+    async fn cleanup_family(&self, family: &str, now: u64) -> Result<usize, Error> {
+        // Left by other refs before they had a family of their own. GitHub
+        // serves a ref its own entries first, so these hide the default
+        // branch's manifests from it.
+        let stray = |entry: &CacheEntry| {
+            family == self.manifest_prefix
+                && self
+                    .default_ref
+                    .as_ref()
+                    .is_some_and(|default_ref| entry.ref_name != *default_ref)
+        };
+        let prefix = format!("{family}#");
         let entries = self.rest.list_caches(&prefix).await?;
         let indexed: Vec<(u64, &CacheEntry)> = entries
             .iter()
@@ -1190,7 +1227,7 @@ impl GcContext {
                 continue;
             };
             let age = now.saturating_sub(created);
-            if index < newest_by_ref[entry.ref_name.as_str()]
+            if (index < newest_by_ref[entry.ref_name.as_str()] || stray(entry))
                 && age > self.policy.min_age
                 && self.rest.delete_by_id(entry.id).await?
             {
@@ -1283,6 +1320,7 @@ pub async fn run(args: &GcArgs) -> ExitCode {
         rest,
         http,
         manifest_prefix: MANIFEST_PREFIX.to_string(),
+        default_ref: crate::gha::default_ref(),
         policy: GcPolicy {
             path_grace: args.grace * SECS_PER_DAY,
             push_ttl: args.push_ttl * SECS_PER_DAY,

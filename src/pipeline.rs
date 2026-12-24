@@ -43,6 +43,11 @@ use futures_util::{StreamExt as _, TryStreamExt as _};
 /// orphaned packs age out through GC and eviction.
 pub const MANIFEST_PREFIX: &str = "m3";
 
+/// SaveMutable family of every ref but the default branch. GitHub looks in
+/// a run's own scope first, so their `m3#` entry would hide every later one
+/// of the default branch.
+pub const BRANCH_MANIFEST_PREFIX: &str = "m3b";
+
 /// Compressed bytes per pack before a new pack is started.
 pub const PACK_TARGET_SIZE: u64 = 64 * 1024 * 1024;
 
@@ -260,9 +265,12 @@ pub struct PipelineContext {
     pub root_key: String,
     /// Workflow run id (`$GITHUB_RUN_ID`); see [`Root::merge`].
     pub run_id: Option<String>,
-    /// SaveMutable family prefix (always [`MANIFEST_PREFIX`] in production;
-    /// tests use distinct prefixes to isolate scenarios).
+    /// SaveMutable family prefix (tests use distinct prefixes to isolate
+    /// scenarios).
     pub manifest_prefix: String,
+    /// Family that is read as well but never written: the default branch's
+    /// on every other ref.
+    pub base_manifest_prefix: Option<String>,
     /// Compressed bytes per pack ([`PACK_TARGET_SIZE`] in production; tests
     /// use small values to exercise pack splitting).
     pub pack_target_size: u64,
@@ -305,6 +313,27 @@ enum Verified {
     VerifyFailed,
 }
 
+/// Load the newest manifest of the `own` family, merged with the newest of
+/// `base`. The index is that of `own` (0 when it has no entry yet).
+pub async fn load_manifests(
+    twirp: &TwirpClient,
+    http: &reqwest::Client,
+    own: &str,
+    base: Option<&str>,
+) -> Result<(u64, Manifest), Error> {
+    let load = async |prefix| {
+        let entry = SaveMutable::new(twirp, http, prefix).load().await?;
+        Ok::<_, Error>(entry.map_or_else(Default::default, |entry| {
+            (entry.index, decode_manifest_or_empty(&entry.data))
+        }))
+    };
+    let (index, mut manifest) = load(own).await?;
+    if let Some(base) = base {
+        manifest = manifest.merge(load(base).await?.1);
+    }
+    Ok((index, manifest))
+}
+
 impl PipelineContext {
     fn save_mutable(&self) -> SaveMutable<'_> {
         SaveMutable::new(&self.twirp, &self.http, &self.manifest_prefix)
@@ -319,10 +348,13 @@ impl PipelineContext {
     /// Like [`Self::load_manifest`], but also returns the SaveMutable index
     /// the manifest was loaded from (0 when none exists yet).
     pub async fn load_manifest_versioned(&self) -> Result<(u64, Manifest), Error> {
-        match self.save_mutable().load().await? {
-            Some(entry) => Ok((entry.index, decode_manifest_or_empty(&entry.data))),
-            None => Ok((0, Manifest::new())),
-        }
+        load_manifests(
+            &self.twirp,
+            &self.http,
+            &self.manifest_prefix,
+            self.base_manifest_prefix.as_deref(),
+        )
+        .await
     }
 
     /// Run the write pipeline.

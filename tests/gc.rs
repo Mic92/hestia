@@ -16,8 +16,9 @@ use hestia::gc::{GcPolicy, RepackOutput, SECS_PER_DAY, SECS_PER_HOUR, TIER_STABL
 use hestia::gha::Error as GhaError;
 use hestia::gha::savemutable::SaveMutable;
 use hestia::manifest::{FileSystemObject, Manifest, PackHash};
-use hestia::pipeline::MANIFEST_PREFIX;
+use hestia::pipeline::{BRANCH_MANIFEST_PREFIX, MANIFEST_PREFIX};
 
+use support::common::store_entry;
 use support::fake_gha::FakeGha;
 use support::sim::{SimCache, SimPath, last_accessed, one_byte_reads};
 
@@ -806,10 +807,19 @@ async fn manifest_cleanup_preserves_ref_heads_and_protected_entries() {
 
         // Exercise both the issue's young main entry and an aged main head:
         // a higher PR index supersedes neither one.
-        for main_age in [60, 2 * HOUR] {
+        // Other refs keep their head in their own family. Their leftovers
+        // in the default branch's family all go.
+        let families = [
+            (MANIFEST_PREFIX, vec![2, 3, 4, 7]),
+            (BRANCH_MANIFEST_PREFIX, vec![2, 7]),
+        ];
+        for (main_age, (family, deleted)) in [60, 2 * HOUR]
+            .into_iter()
+            .flat_map(|age| families.iter().map(move |family| (age, family)))
+        {
             let entry = |id, suffix, ref_name, version, created: String| {
                 json!({
-                    "id": id, "key": format!("{MANIFEST_PREFIX}#{suffix}"),
+                    "id": id, "key": format!("{family}#{suffix}"),
                     "ref": ref_name, "version": version, "created_at": created,
                 })
             };
@@ -837,10 +847,10 @@ async fn manifest_cleanup_preserves_ref_heads_and_protected_entries() {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|entry| entry["id"] != 2 && entry["id"] != 7)
+                .filter(|entry| !deleted.contains(&entry["id"].as_u64().unwrap()))
                 .cloned()
                 .collect();
-            assert_eq!(gc.cleanup_manifests(T0).await.unwrap(), 2);
+            assert_eq!(gc.cleanup_manifests(T0).await.unwrap(), deleted.len());
             assert_eq!(*entries.lock().unwrap(), expected);
             assert_eq!(gc.cleanup_manifests(T0).await.unwrap(), 0);
             assert!(!gc.rest.delete_by_id(2).await.unwrap());
@@ -1112,6 +1122,91 @@ async fn stale_drain_resurrecting_dropped_path_keeps_its_pack() {
         sim.gc(GcPolicy::default()).run(false, t2).await.unwrap();
         sim.assert_no_dangling_pack_references().await;
         sim.assert_readable(&[&big, &small]).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn gc_leaves_other_refs_their_packs() {
+    timed(async {
+        for other_ref in ["refs/pull/7/merge", "refs/heads/feature"] {
+            let fake = FakeGha::start().await;
+            let http = client();
+            let sim = SimCache::new(&fake, &http);
+            let app = [SimPath::new("app", 1, 40_000)];
+            let changed = [SimPath::new("changed-app", 2, 40_000)];
+
+            fake.set_clock(T0);
+            sim.push("main", &app, &app, T0).await;
+            fake.set_ref(other_ref);
+            let packs = sim.stored_pack_keys().await;
+            sim.push("7/merge", &changed, &changed, T0).await;
+            for _ in 0..2 {
+                SaveMutable::new(&sim.twirp, &sim.http, BRANCH_MANIFEST_PREFIX)
+                    .save(|_| Ok(Vec::new()))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(sim.stored_pack_keys().await.len(), packs.len() + 1);
+
+            fake.set_ref("refs/heads/main");
+            let now = T0 + 2 * DAY;
+            fake.set_clock(now);
+            sim.gc(GcPolicy::default()).run(false, now).await.unwrap();
+
+            assert_eq!(sim.stored_pack_keys().await.len(), packs.len() + 1);
+            let manifests = sim.rest.list_caches("m3b#").await.unwrap();
+            let keys: Vec<&str> = manifests.iter().map(|entry| entry.key.as_str()).collect();
+            assert_eq!(keys, ["m3b#2"]);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn gc_deletes_only_the_default_branch_copy_of_a_pack() {
+    timed(async {
+        let fake = FakeGha::start().await;
+        let http = client();
+        let sim = SimCache::new(&fake, &http);
+        let key = pack_cache_key(&PackHash::digest(b"same pack"));
+
+        fake.set_clock(T0);
+        for git_ref in ["refs/pull/7/merge", "refs/heads/main"] {
+            fake.set_ref(git_ref);
+            store_entry(&sim.twirp, &sim.http, &key, b"same pack").await;
+        }
+        let now = T0 + 2 * DAY;
+        fake.set_clock(now);
+        let report = sim.gc(GcPolicy::default()).run(false, now).await.unwrap();
+
+        assert_eq!(report.orphans_deleted, 1);
+        let left = sim.rest.list_caches(&key).await.unwrap();
+        let refs: Vec<&str> = left.iter().map(|entry| entry.ref_name.as_str()).collect();
+        assert_eq!(refs, ["refs/pull/7/merge"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn gc_runs_when_only_another_ref_left_manifests_in_the_default_family() {
+    timed(async {
+        let fake = FakeGha::start().await;
+        let http = client();
+        let sim = SimCache::new(&fake, &http);
+
+        fake.set_clock(T0);
+        fake.set_ref("refs/pull/7/merge");
+        SaveMutable::new(&sim.twirp, &sim.http, MANIFEST_PREFIX)
+            .save(|_| Ok(Vec::new()))
+            .await
+            .unwrap();
+        fake.set_ref("refs/heads/main");
+        let now = T0 + 2 * DAY;
+        fake.set_clock(now);
+        let report = sim.gc(GcPolicy::default()).run(false, now).await.unwrap();
+
+        assert_eq!(report.manifests_deleted, 1);
     })
     .await;
 }

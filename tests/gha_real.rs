@@ -143,7 +143,7 @@ async fn real_blob_round_trip_range_read_and_delete() {
 
     // ...and REST delete removes it for real (deletes propagate eventually,
     // like lookups).
-    let deleted = rest.delete_by_key(&key).await.unwrap();
+    let deleted = rest.delete_by_key(&key, None).await.unwrap();
     assert!(
         deleted.iter().any(|entry| entry.key == key),
         "delete did not report the entry: {deleted:?}"
@@ -225,6 +225,8 @@ async fn real_miss_and_restore_key_prefix() {
 
     // Cleanup.
     for version in 1..=2u8 {
-        let _ = rest.delete_by_key(&format!("{family}#{version}")).await;
+        let _ = rest
+            .delete_by_key(&format!("{family}#{version}"), None)
+            .await;
     }
 }

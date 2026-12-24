@@ -15,6 +15,19 @@ pub mod rest;
 pub mod savemutable;
 pub mod twirp;
 
+/// Ref of the default branch, from the event payload (no environment
+/// variable carries it).
+pub fn default_ref() -> Option<String> {
+    let event = std::fs::read(std::env::var_os("GITHUB_EVENT_PATH")?).ok()?;
+    default_ref_of_event(&event)
+}
+
+fn default_ref_of_event(event: &[u8]) -> Option<String> {
+    let event: serde_json::Value = serde_json::from_slice(event).ok()?;
+    let branch = event["repository"]["default_branch"].as_str()?;
+    Some(format!("refs/heads/{branch}"))
+}
+
 /// Errors shared by all GHA cache client modules.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -72,5 +85,21 @@ impl Error {
     /// True if this error is a Twirp `not_found` response.
     pub fn is_not_found(&self) -> bool {
         matches!(self, Error::Twirp { code, .. } if code == "not_found")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_ref_of_event;
+
+    #[test]
+    fn default_ref_comes_from_the_event_payload() {
+        let event = br#"{"repository": {"default_branch": "trunk"}}"#;
+        assert_eq!(
+            default_ref_of_event(event).as_deref(),
+            Some("refs/heads/trunk")
+        );
+        assert_eq!(default_ref_of_event(b"{}"), None);
+        assert_eq!(default_ref_of_event(b"not json"), None);
     }
 }
