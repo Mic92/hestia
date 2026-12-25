@@ -204,3 +204,31 @@ async fn hook_exits_zero_when_daemon_hangs_up_without_responding() {
     assert!(output.status.success());
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn hook_skip_fods_registers_nothing_for_a_fixed_output_derivation() {
+    let dir = tempfile::tempdir().unwrap();
+    let drv = dir.path().join("src.drv");
+    std::fs::write(
+        &drv,
+        r#"Derive([("out","/nix/store/a-src","sha256","beef")],[],[])"#,
+    )
+    .unwrap();
+
+    // The daemon is not contacted: a missing socket would be reported.
+    let output = Command::new(HESTIA_BIN)
+        .args(["hook", "--skip-fods", "--socket", "/nonexistent/hook.sock"])
+        .env("DRV_PATH", &drv)
+        .env("OUT_PATHS", "/nix/store/a-src")
+        .output()
+        .await
+        .expect("failed to spawn hestia binary");
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        format!(
+            "hestia hook: skipping fixed-output derivation {}",
+            drv.display()
+        )
+    );
+}

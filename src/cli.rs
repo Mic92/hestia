@@ -162,6 +162,10 @@ pub struct HookArgs {
     #[arg(long, default_value = DEFAULT_SOCKET)]
     pub socket: PathBuf,
 
+    /// Register nothing if $DRV_PATH is a fixed-output derivation.
+    #[arg(long)]
+    pub skip_fods: bool,
+
     /// Store paths to register; falls back to $OUT_PATHS if empty.
     #[arg(value_name = "PATH")]
     pub paths: Vec<PathBuf>,

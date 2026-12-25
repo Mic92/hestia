@@ -39,6 +39,7 @@ requires Nix 2.15 or newer.
 | Flag | Default | Description |
 |---|---|---|
 | `--socket <PATH>` | `/tmp/hestia/hook.sock` | Daemon socket. |
+| `--skip-fods` | off | Register nothing if `$DRV_PATH` is a fixed-output derivation. |
 | `[PATH]...` | `$OUT_PATHS` | Store paths to register. |
 
 Always exits 0 (a failing post-build-hook would fail the build).
