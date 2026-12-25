@@ -224,6 +224,7 @@ All inputs are optional; the defaults work for the quick start above.
 | `local-key-names` | readable `secret-key-files` | Space-separated key names of this runner's own builds, which the filter keeps caching when `upstream-cache-key-names` is unset. |
 | `filter-drv-closures` | `false` | Apply the upstream filter to registered derivation closures; requires `upstream-cache-filter`. Use `hestia prefetch` for bulk closure fetching. |
 | `read-only` | `false` | Substitute from the cache but never write to it (no post-build-hook, no drain). |
+| `no-hook` | `false` | Skip installing `post-build-hook` while keeping the daemon writable (register outputs explicitly via `hestia hook`). |
 | `no-closure` | `false` | Cache built paths only, without their runtime closure. |
 
 The GC workflow takes one input: `dry-run` (plan only, delete nothing); see

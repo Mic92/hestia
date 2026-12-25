@@ -50,6 +50,10 @@ function readOnly() {
   return getInput('read-only') === 'true';
 }
 
+function noHook() {
+  return getInput('no-hook') === 'true';
+}
+
 /**
  * Save a value for this invocation's post step (the runner exposes it there
  * as STATE_<name>). Unlike exported environment variables, state is not
@@ -504,7 +508,7 @@ async function main() {
   // Read-only: no post-build-hook, so nothing is registered (and chunked)
   // in the first place; --read-only additionally makes the daemon refuse
   // writes from other clients (hestia matrix, manual hooks, final drain).
-  const hookShim = readOnly() ? null : writeHookShim(installDir, hestiaBin, socket);
+  const hookShim = readOnly() || noHook() ? null : writeHookShim(installDir, hestiaBin, socket);
   configureNix(installDir, listen, hookShim);
   const daemonPid = startDaemon(hestiaBin, listen, socket, logFile);
   await waitForReadiness(listen, logFile, daemonPid);
