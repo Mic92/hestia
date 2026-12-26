@@ -697,6 +697,26 @@ impl Manifest {
         Self::from_wire(decode_wire(data, MAX_MANIFEST_CBOR_BYTES)?)
     }
 
+    /// The packs an encoded manifest refers to, without building the
+    /// manifest: GC reads these from every stored version.
+    pub fn decode_packs(data: &[u8]) -> Result<BTreeSet<PackHash>, Error> {
+        #[derive(Deserialize)]
+        struct Packs {
+            #[serde(default)]
+            pack_hashes: Blob,
+        }
+        let packs: Packs = decode_wire(data, MAX_MANIFEST_CBOR_BYTES)?;
+        let (hashes, rest) = packs.pack_hashes.0.as_chunks::<{ PackHash::LEN }>();
+        if !rest.is_empty() {
+            return Err(Error::InvalidEncoding(format!(
+                "pack hash table length {} is not a multiple of {}",
+                packs.pack_hashes.0.len(),
+                PackHash::LEN
+            )));
+        }
+        Ok(hashes.iter().map(|bytes| Blake3Pack(*bytes)).collect())
+    }
+
     fn to_wire(&self) -> WireManifest<WirePaths<'_>> {
         // Chunk table: every chunk hash the manifest mentions. File trees
         // may reference chunks the chunk index does not know (their
@@ -1169,6 +1189,20 @@ mod tests {
             "expected InvalidEncoding, got {:?}",
             result.map(|_| ())
         );
+    }
+
+    #[test]
+    fn decode_packs_lists_the_packs_of_the_manifest() {
+        let manifest = sample_manifest();
+        let packs = Manifest::decode_packs(&manifest.encode().unwrap()).unwrap();
+        let expected: BTreeSet<PackHash> = manifest
+            .packs
+            .keys()
+            .copied()
+            .chain(manifest.chunks.values().map(|location| location.pack))
+            .collect();
+        assert!(!expected.is_empty());
+        assert_eq!(packs, expected);
     }
 
     #[test]
