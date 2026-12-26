@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
 
+env:
+  DOGFOOD: ${{ vars.HESTIA_DOGFOOD == 'true' || github.event.pull_request.head.repo.fork == true }}
+
 jobs:
   # Formatting, clippy, tests, and the package build, all as flake checks.
   #
@@ -32,7 +35,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: NixOS/nix-installer-action@main
       - name: Start hestia cache (dogfood)
-        if: vars.HESTIA_DOGFOOD == 'true'
+        if: env.DOGFOOD == 'true'
         uses: ./
       - name: Run flake checks
         run: nix flake check --print-build-logs
@@ -60,7 +63,7 @@ jobs:
       # Dogfood substituter, so the nix build below substitutes instead of
       # compiling. Must run before the token-only invocation below.
       - name: Start hestia cache (dogfood)
-        if: vars.HESTIA_DOGFOOD == 'true'
+        if: env.DOGFOOD == 'true'
         uses: ./
       # Explicitly empty binary/version: token-capture-only mode (must
       # stay tested). version defaults to "latest" when omitted.
@@ -120,13 +123,13 @@ jobs:
       # Substituter for the nix build below; also exports the cache tokens
       # GC needs to read manifests.
       - name: Start hestia cache (dogfood)
-        if: vars.HESTIA_DOGFOOD == 'true'
+        if: env.DOGFOOD == 'true'
         uses: ./
-      # Token-capture-only mode when dogfooding is off (forks). Explicitly
+      # Token-capture-only mode when dogfooding is off. Explicitly
       # empty version: it defaults to "latest" when omitted, which would
       # start an unwanted daemon.
       - uses: ./
-        if: vars.HESTIA_DOGFOOD != 'true'
+        if: env.DOGFOOD != 'true'
         with:
           version: ""
       - name: Build hestia
@@ -154,9 +157,9 @@ jobs:
       - uses: actions/checkout@v7
       - uses: NixOS/nix-installer-action@main
       # Dogfood substituter, so the nix build below substitutes instead of
-      # compiling (forks without the variables build from source).
+      # compiling.
       - name: Start hestia cache (dogfood)
-        if: vars.HESTIA_DOGFOOD == 'true'
+        if: env.DOGFOOD == 'true'
         uses: ./
       - name: Build hestia
         run: nix build .# -o hestia-bin
@@ -203,9 +206,9 @@ jobs:
       - uses: actions/checkout@v7
       - uses: NixOS/nix-installer-action@main
       # Dogfood substituter, so the nix build below substitutes instead of
-      # compiling (forks without the variables build from source).
+      # compiling.
       - name: Start hestia cache (dogfood)
-        if: vars.HESTIA_DOGFOOD == 'true'
+        if: env.DOGFOOD == 'true'
         uses: ./
       - name: Build hestia
         run: nix build .# -o hestia-bin
@@ -240,9 +243,9 @@ jobs:
       - uses: actions/checkout@v7
       - uses: NixOS/nix-installer-action@main
       # Dogfood substituter, so the nix build below substitutes instead of
-      # compiling (forks without the variables build from source).
+      # compiling.
       - name: Start hestia cache (dogfood)
-        if: vars.HESTIA_DOGFOOD == 'true'
+        if: env.DOGFOOD == 'true'
         uses: ./
       - name: Build hestia
         run: nix build .# -o hestia-bin
