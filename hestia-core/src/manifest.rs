@@ -549,8 +549,11 @@ struct WireChunkList {
 /// The hash tables are concatenated, sorted hashes; a hash's position is
 /// its table index. Location rows are parallel arrays sorted by
 /// (pack index, offset), with offsets delta-encoded within each pack.
+///
+/// `P` is the paths column: a map when decoding, [`WirePaths`] when
+/// encoding.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct WireManifest {
+struct WireManifest<P = BTreeMap<PathHash, PathEntry<WireChunkList>>> {
     #[serde(default)]
     chunk_hashes: Blob,
     #[serde(default)]
@@ -571,9 +574,47 @@ struct WireManifest {
     #[serde(default)]
     pack_infos: BTreeMap<u64, PackInfo>,
     #[serde(default)]
-    paths: BTreeMap<PathHash, PathEntry<WireChunkList>>,
+    paths: P,
     #[serde(default)]
     roots: BTreeMap<String, Root>,
+}
+
+/// The paths column of a manifest being encoded. Converts one entry at a
+/// time, so that no second copy of all file trees is held.
+struct WirePaths<'a> {
+    paths: &'a BTreeMap<PathHash, PathEntry>,
+    /// Sorted, as in the encoded chunk table.
+    chunk_table: Vec<ChunkHash>,
+}
+
+impl WirePaths<'_> {
+    fn chunk_index(&self, hash: &ChunkHash) -> u64 {
+        self.chunk_table
+            .binary_search(hash)
+            .expect("the chunk table holds every chunk of the manifest") as u64
+    }
+}
+
+impl Serialize for WirePaths<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let mut map = serializer.serialize_map(Some(self.paths.len()))?;
+        for (hash, entry) in self.paths {
+            let entry = entry.clone().map_contents(&mut |list: ChunkList| {
+                Ok::<_, std::convert::Infallible>(WireChunkList {
+                    chunks: list
+                        .chunks
+                        .iter()
+                        .map(|hash| self.chunk_index(hash))
+                        .collect(),
+                    rewrites: list.rewrites,
+                })
+            });
+            let Ok(entry) = entry;
+            map.serialize_entry(hash, &entry)?;
+        }
+        map.end()
+    }
 }
 
 /// Rebuild a tree with its file contents transformed by `f`.
@@ -622,6 +663,22 @@ const ZSTD_LEVEL: i32 = 9;
 /// headroom while an over-long stream surfaces as a normal decode error.
 const MAX_MANIFEST_CBOR_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Parse the CBOR of a stored manifest blob from the decompression stream,
+/// so that it is never held in full.
+fn decode_wire<T: serde::de::DeserializeOwned>(data: &[u8], bound: u64) -> Result<T, Error> {
+    use std::io::Read as _;
+    // One byte past the bound tells an oversized stream from one that
+    // ends at the bound.
+    let mut cbor = std::io::BufReader::new(zstd::Decoder::with_buffer(data)?.take(bound + 1));
+    let wire = ciborium::from_reader(&mut cbor);
+    if cbor.get_ref().limit() == 0 {
+        return Err(Error::InvalidEncoding(format!(
+            "manifest decompresses past the {bound}-byte bound (corrupt or malicious data)"
+        )));
+    }
+    Ok(wire?)
+}
+
 impl Manifest {
     pub fn new() -> Self {
         Self::default()
@@ -629,44 +686,49 @@ impl Manifest {
 
     /// Serialize to zstd-compressed columnar CBOR.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        let mut cbor = Vec::new();
-        ciborium::into_writer(&self.to_wire()?, &mut cbor)?;
-        Ok(zstd::encode_all(cbor.as_slice(), ZSTD_LEVEL)?)
+        let mut encoder = std::io::BufWriter::new(zstd::Encoder::new(Vec::new(), ZSTD_LEVEL)?);
+        ciborium::into_writer(&self.to_wire(), &mut encoder)?;
+        let encoder = encoder.into_inner().map_err(|err| err.into_error())?;
+        Ok(encoder.finish()?)
     }
 
     /// Deserialize from zstd-compressed columnar CBOR.
     pub fn decode(data: &[u8]) -> Result<Self, Error> {
-        use std::io::Read as _;
-        let mut cbor = Vec::new();
-        // Read one byte past the bound: enough to detect an oversized
-        // stream without buffering its full payload.
-        zstd::Decoder::with_buffer(data)?
-            .take(MAX_MANIFEST_CBOR_BYTES + 1)
-            .read_to_end(&mut cbor)?;
-        if cbor.len() as u64 > MAX_MANIFEST_CBOR_BYTES {
-            return Err(Error::InvalidEncoding(format!(
-                "manifest decompresses past the {MAX_MANIFEST_CBOR_BYTES}-byte bound \
-                 (corrupt or malicious data)"
-            )));
-        }
-        Self::from_wire(ciborium::from_reader(cbor.as_slice())?)
+        Self::from_wire(decode_wire(data, MAX_MANIFEST_CBOR_BYTES)?)
     }
 
-    fn to_wire(&self) -> Result<WireManifest, Error> {
+    /// The packs an encoded manifest refers to, without building the
+    /// manifest: GC reads these from every stored version.
+    pub fn decode_packs(data: &[u8]) -> Result<BTreeSet<PackHash>, Error> {
+        #[derive(Deserialize)]
+        struct Packs {
+            #[serde(default)]
+            pack_hashes: Blob,
+        }
+        let packs: Packs = decode_wire(data, MAX_MANIFEST_CBOR_BYTES)?;
+        let (hashes, rest) = packs.pack_hashes.0.as_chunks::<{ PackHash::LEN }>();
+        if !rest.is_empty() {
+            return Err(Error::InvalidEncoding(format!(
+                "pack hash table length {} is not a multiple of {}",
+                packs.pack_hashes.0.len(),
+                PackHash::LEN
+            )));
+        }
+        Ok(hashes.iter().map(|bytes| Blake3Pack(*bytes)).collect())
+    }
+
+    fn to_wire(&self) -> WireManifest<WirePaths<'_>> {
         // Chunk table: every chunk hash the manifest mentions. File trees
         // may reference chunks the chunk index does not know (their
         // location lives in another manifest version), so this is a union.
-        let mut chunk_table: BTreeSet<ChunkHash> = self.chunks.keys().copied().collect();
+        let mut chunk_table: Vec<ChunkHash> = self.chunks.keys().copied().collect();
         for entry in self.paths.values() {
             visit_contents(&entry.tree, &mut |list: &ChunkList| {
                 chunk_table.extend(list.chunks.iter().copied());
             });
         }
-        let chunk_index: BTreeMap<ChunkHash, u64> = chunk_table
-            .iter()
-            .enumerate()
-            .map(|(index, hash)| (*hash, index as u64))
-            .collect();
+        chunk_table.sort_unstable();
+        chunk_table.dedup();
 
         // Same for the pack table.
         let mut pack_table: BTreeSet<PackHash> = self.packs.keys().copied().collect();
@@ -680,13 +742,22 @@ impl Manifest {
         let mut wire = WireManifest {
             chunk_hashes: Blob(chunk_table.iter().flat_map(|hash| hash.0).collect()),
             pack_hashes: Blob(pack_table.iter().flat_map(|hash| hash.0).collect()),
+            location_chunks: Vec::new(),
+            location_packs: Vec::new(),
+            location_offsets: Vec::new(),
+            location_compressed_sizes: Vec::new(),
+            location_uncompressed_sizes: Vec::new(),
+            location_repacks_survived: Vec::new(),
             pack_infos: self
                 .packs
                 .iter()
                 .map(|(hash, info)| (pack_index[hash], info.clone()))
                 .collect(),
+            paths: WirePaths {
+                paths: &self.paths,
+                chunk_table,
+            },
             roots: self.roots.clone(),
-            ..WireManifest::default()
         };
 
         let mut rows: Vec<(&ChunkHash, &ChunkLocation)> = self.chunks.iter().collect();
@@ -695,7 +766,7 @@ impl Manifest {
         for (hash, location) in rows {
             let pack = pack_index[&location.pack];
             let previous = previous_offset.insert(pack, location.offset).unwrap_or(0);
-            wire.location_chunks.push(chunk_index[hash]);
+            wire.location_chunks.push(wire.paths.chunk_index(hash));
             wire.location_packs.push(pack);
             wire.location_offsets.push(location.offset - previous);
             wire.location_compressed_sizes
@@ -705,25 +776,10 @@ impl Manifest {
             wire.location_repacks_survived
                 .push(location.repacks_survived);
         }
-
-        wire.paths = self
-            .paths
-            .iter()
-            .map(|(hash, entry)| {
-                let entry = entry.clone().map_contents(&mut |list: ChunkList| {
-                    Ok::<_, Error>(WireChunkList {
-                        chunks: list.chunks.iter().map(|hash| chunk_index[hash]).collect(),
-                        rewrites: list.rewrites,
-                    })
-                })?;
-                Ok((*hash, entry))
-            })
-            .collect::<Result<_, Error>>()?;
-
-        Ok(wire)
+        wire
     }
 
-    fn from_wire(wire: WireManifest) -> Result<Self, Error> {
+    fn from_wire(mut wire: WireManifest) -> Result<Self, Error> {
         let invalid = |message: String| Error::InvalidEncoding(message);
 
         if !wire.chunk_hashes.0.len().is_multiple_of(ChunkHash::LEN) {
@@ -740,8 +796,7 @@ impl Manifest {
                 PackHash::LEN
             )));
         }
-        let chunk_table: Vec<ChunkHash> = wire
-            .chunk_hashes
+        let chunk_table: Vec<ChunkHash> = std::mem::take(&mut wire.chunk_hashes)
             .0
             .as_chunks::<{ ChunkHash::LEN }>()
             .0
@@ -1119,18 +1174,35 @@ mod tests {
     }
 
     #[test]
-    fn manifest_zstd_bomb_is_an_error_not_an_allocation() {
-        // A small zstd stream of zeros decompressing far past any real
-        // manifest must be rejected at the size bound, before the full
-        // payload is buffered.
-        let bomb_payload = vec![0u8; 512 * 1024 * 1024];
-        let bomb = zstd::encode_all(bomb_payload.as_slice(), 3).unwrap();
-        assert!(bomb.len() < 1024 * 1024, "bomb must be small on the wire");
-        let result = Manifest::decode(&bomb);
+    fn manifest_past_the_size_bound_is_an_error() {
+        // A hash table that alone exceeds the bound, small once compressed.
+        let bound = 1024 * 1024;
+        let wire = BTreeMap::from([("chunk_hashes", Blob(vec![0; 2 * bound]))]);
+        let mut cbor = Vec::new();
+        ciborium::into_writer(&wire, &mut cbor).unwrap();
+        let bomb = zstd::encode_all(cbor.as_slice(), 3).unwrap();
+        assert!(bomb.len() < bound);
+
+        let result = decode_wire::<WireManifest>(&bomb, bound as u64);
         assert!(
             matches!(result, Err(Error::InvalidEncoding(_))),
-            "expected InvalidEncoding, got {result:?}"
+            "expected InvalidEncoding, got {:?}",
+            result.map(|_| ())
         );
+    }
+
+    #[test]
+    fn decode_packs_lists_the_packs_of_the_manifest() {
+        let manifest = sample_manifest();
+        let packs = Manifest::decode_packs(&manifest.encode().unwrap()).unwrap();
+        let expected: BTreeSet<PackHash> = manifest
+            .packs
+            .keys()
+            .copied()
+            .chain(manifest.chunks.values().map(|location| location.pack))
+            .collect();
+        assert!(!expected.is_empty());
+        assert_eq!(packs, expected);
     }
 
     #[test]

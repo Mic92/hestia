@@ -845,8 +845,7 @@ impl GcContext {
             match self.twirp.get_download_url(&entry.key, &[]).await? {
                 DownloadUrl::Hit { url, .. } => {
                     let data = blob::get(&self.http, &url, None).await?;
-                    let manifest = Manifest::decode(&data)?;
-                    protected.extend(manifest.packs.keys().copied());
+                    protected.extend(Manifest::decode_packs(&data)?);
                 }
                 DownloadUrl::Miss => {}
             }
