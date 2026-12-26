@@ -173,9 +173,9 @@ impl SimCache {
             let hash = path.path_hash();
             if let Some(existing) = current.paths.get(&hash) {
                 // Dedup-skip: bump the push clock (PushTTL liveness).
-                let mut entry = existing.clone();
+                let mut entry = PathEntry::clone(existing);
                 entry.last_pushed = now;
-                delta.paths.insert(hash, entry);
+                delta.paths.insert(hash, entry.into());
                 continue;
             }
 
@@ -206,7 +206,8 @@ impl SimCache {
                     tree,
                     last_reachable: 0,
                     last_pushed: now,
-                },
+                }
+                .into(),
             );
         }
 

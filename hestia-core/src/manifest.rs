@@ -6,6 +6,7 @@
 //! without breaking older readers.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -314,7 +315,7 @@ pub struct Root {
 /// [`Manifest::decode`] translate to and from the columnar wire form.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Manifest {
-    pub paths: BTreeMap<PathHash, PathEntry>,
+    pub paths: BTreeMap<PathHash, Arc<PathEntry>>,
     pub chunks: BTreeMap<ChunkHash, ChunkLocation>,
     /// Packs keyed by hash, so dedup-by-hash is the natural merge operation.
     pub packs: BTreeMap<PackHash, PackInfo>,
@@ -336,7 +337,10 @@ impl PathEntry {
     }
 
     /// Merge two entries describing the same store path.
-    fn merge(a: Self, b: Self) -> Self {
+    ///
+    /// Entries are shared between the manifests of a process. Equal entries
+    /// keep `a`, so merging into the longer-lived manifest keeps one copy.
+    fn merge(a: Arc<Self>, b: Arc<Self>) -> Arc<Self> {
         // Identical entries are the common case (drain commits merge
         // near-identical manifests on every retry); skip the tie-break
         // below, which clones and CBOR-serializes both entries.
@@ -368,8 +372,11 @@ impl PathEntry {
         };
         let (mut winner, loser) = if a_wins { (a, b) } else { (b, a) };
         // Clocks advance monotonically across both histories.
-        winner.last_reachable = winner.last_reachable.max(loser.last_reachable);
-        winner.last_pushed = winner.last_pushed.max(loser.last_pushed);
+        if loser.last_reachable > winner.last_reachable || loser.last_pushed > winner.last_pushed {
+            let winner = Arc::make_mut(&mut winner);
+            winner.last_reachable = winner.last_reachable.max(loser.last_reachable);
+            winner.last_pushed = winner.last_pushed.max(loser.last_pushed);
+        }
         winner
     }
 }
@@ -485,8 +492,10 @@ impl Manifest {
     /// GC mark phase: bump `last_reachable` of every reachable path to `now`.
     pub fn mark_reachable(&mut self, now: u64) {
         for path in self.reachable() {
-            if let Some(entry) = self.paths.get_mut(&path) {
-                entry.last_reachable = entry.last_reachable.max(now);
+            if let Some(entry) = self.paths.get_mut(&path)
+                && entry.last_reachable < now
+            {
+                Arc::make_mut(entry).last_reachable = now;
             }
         }
     }
@@ -582,7 +591,7 @@ struct WireManifest<P = BTreeMap<PathHash, PathEntry<WireChunkList>>> {
 /// The paths column of a manifest being encoded. Converts one entry at a
 /// time, so that no second copy of all file trees is held.
 struct WirePaths<'a> {
-    paths: &'a BTreeMap<PathHash, PathEntry>,
+    paths: &'a BTreeMap<PathHash, Arc<PathEntry>>,
     /// Sorted, as in the encoded chunk table.
     chunk_table: Vec<ChunkHash>,
 }
@@ -600,7 +609,7 @@ impl Serialize for WirePaths<'_> {
         use serde::ser::SerializeMap as _;
         let mut map = serializer.serialize_map(Some(self.paths.len()))?;
         for (hash, entry) in self.paths {
-            let entry = entry.clone().map_contents(&mut |list: ChunkList| {
+            let entry = PathEntry::clone(entry).map_contents(&mut |list: ChunkList| {
                 Ok::<_, std::convert::Infallible>(WireChunkList {
                     chunks: list
                         .chunks
@@ -884,7 +893,7 @@ impl Manifest {
                         rewrites: list.rewrites,
                     })
                 })?;
-                Ok((hash, entry))
+                Ok((hash, Arc::new(entry)))
             })
             .collect::<Result<BTreeMap<_, _>, Error>>()?;
 
@@ -986,9 +995,12 @@ mod tests {
                 })),
                 last_reachable: 1000,
                 last_pushed: 2000,
-            },
+            }
+            .into(),
         );
-        manifest.paths.insert(path_hash(2), sample_path_entry(2));
+        manifest
+            .paths
+            .insert(path_hash(2), sample_path_entry(2).into());
         manifest.chunks.insert(
             chunk_a,
             ChunkLocation {
@@ -1297,14 +1309,19 @@ mod tests {
         entry_new.last_reachable = 50;
         entry_new.deriver = Some(new_drv.clone());
 
-        a.paths.insert(path_hash(1), entry_old);
-        b.paths.insert(path_hash(1), entry_new);
+        a.paths.insert(path_hash(1), entry_old.into());
+        b.paths.insert(path_hash(1), entry_new.into());
         // Disjoint paths survive in the union.
-        a.paths.insert(path_hash(2), sample_path_entry(2));
-        b.paths.insert(path_hash(3), sample_path_entry(3));
+        a.paths.insert(path_hash(2), sample_path_entry(2).into());
+        b.paths.insert(path_hash(3), sample_path_entry(3).into());
+        // Equal entries keep the allocation of the manifest merged into.
+        let shared = Arc::new(sample_path_entry(4));
+        a.paths.insert(path_hash(4), Arc::clone(&shared));
+        b.paths.insert(path_hash(4), sample_path_entry(4).into());
 
         let merged = a.merge(b);
-        assert_eq!(merged.paths.len(), 3);
+        assert_eq!(merged.paths.len(), 4);
+        assert!(Arc::ptr_eq(&merged.paths[&path_hash(4)], &shared));
         let winner = &merged.paths[&path_hash(1)];
         assert_eq!(winner.deriver, Some(new_drv));
         assert_eq!(winner.last_pushed, 200);
@@ -1327,9 +1344,9 @@ mod tests {
         assert_eq!(a.nar_hash, b.nar_hash);
 
         let mut manifest_a = Manifest::new();
-        manifest_a.paths.insert(path_hash(1), a);
+        manifest_a.paths.insert(path_hash(1), a.into());
         let mut manifest_b = Manifest::new();
-        manifest_b.paths.insert(path_hash(1), b);
+        manifest_b.paths.insert(path_hash(1), b.into());
 
         let ab = manifest_a.clone().merge(manifest_b.clone());
         let ba = manifest_b.merge(manifest_a);
@@ -1436,19 +1453,20 @@ mod tests {
         let mut manifest = Manifest::new();
         // Graph: root -> 1 -> 2 -> 3, and 2 -> 99 (upstream, not in manifest).
         // Path 4 exists but is unreachable.
-        manifest
-            .paths
-            .insert(path_hash(1), entry_with_refs(1, vec![store_path(2)], 100));
+        manifest.paths.insert(
+            path_hash(1),
+            entry_with_refs(1, vec![store_path(2)], 100).into(),
+        );
         manifest.paths.insert(
             path_hash(2),
-            entry_with_refs(2, vec![store_path(3), store_path(99)], 100),
+            entry_with_refs(2, vec![store_path(3), store_path(99)], 100).into(),
         );
         manifest
             .paths
-            .insert(path_hash(3), entry_with_refs(3, vec![], 100));
+            .insert(path_hash(3), entry_with_refs(3, vec![], 100).into());
         manifest
             .paths
-            .insert(path_hash(4), entry_with_refs(4, vec![], 100));
+            .insert(path_hash(4), entry_with_refs(4, vec![], 100).into());
         manifest.roots.insert(
             "main-x86_64-linux".into(),
             Root {
@@ -1473,11 +1491,12 @@ mod tests {
         // 1 <-> 2 reference cycle (self-references happen in practice).
         manifest.paths.insert(
             path_hash(1),
-            entry_with_refs(1, vec![store_path(2), store_path(1)], 100),
+            entry_with_refs(1, vec![store_path(2), store_path(1)], 100).into(),
         );
-        manifest
-            .paths
-            .insert(path_hash(2), entry_with_refs(2, vec![store_path(1)], 100));
+        manifest.paths.insert(
+            path_hash(2),
+            entry_with_refs(2, vec![store_path(1)], 100).into(),
+        );
         manifest.roots.insert(
             "main".into(),
             Root {
@@ -1494,10 +1513,10 @@ mod tests {
         let mut manifest = Manifest::new();
         manifest
             .paths
-            .insert(path_hash(1), entry_with_refs(1, vec![], 100));
+            .insert(path_hash(1), entry_with_refs(1, vec![], 100).into());
         manifest
             .paths
-            .insert(path_hash(2), entry_with_refs(2, vec![], 100));
+            .insert(path_hash(2), entry_with_refs(2, vec![], 100).into());
         manifest.roots.insert(
             "main".into(),
             Root {
@@ -1631,7 +1650,11 @@ mod tests {
 
         fn arb_manifest() -> impl Strategy<Value = Manifest> {
             (
-                proptest::collection::btree_map(arb_path_hash(), arb_path_entry(), 0..4),
+                proptest::collection::btree_map(
+                    arb_path_hash(),
+                    arb_path_entry().prop_map(Arc::new),
+                    0..4,
+                ),
                 proptest::collection::btree_map(arb_chunk_hash(), arb_chunk_location(), 0..4),
                 proptest::collection::btree_map(arb_pack_hash(), arb_pack_info(), 0..3),
                 proptest::collection::btree_map("[a-z]{1,4}", arb_root(), 0..3),

@@ -237,7 +237,8 @@ impl ManifestStore {
         });
     }
 
-    /// The served manifest and its version (clone; manifests are small).
+    /// The served manifest and its version. The clone shares its path
+    /// entries with the served manifest.
     pub fn versioned(&self) -> (u64, Manifest) {
         let view = self.view();
         (view.version, view.manifest.clone())
@@ -1115,7 +1116,7 @@ async fn export_window(
 ) -> Result<Vec<u8>, String> {
     let entries: Vec<(PathHash, &PathEntry)> = window
         .iter()
-        .map(|hash| (*hash, &view.manifest.paths[hash]))
+        .map(|hash| (*hash, &*view.manifest.paths[hash]))
         .collect();
     let needed: BTreeSet<ChunkHash> = entries
         .iter()
@@ -1254,8 +1255,12 @@ mod tests {
         assert_eq!(store.path_count(), 0);
 
         let mut manifest = Manifest::new();
-        manifest.paths.insert(test_path_hash(1), test_entry(1));
-        manifest.paths.insert(test_path_hash(2), test_entry(2));
+        manifest
+            .paths
+            .insert(test_path_hash(1), test_entry(1).into());
+        manifest
+            .paths
+            .insert(test_path_hash(2), test_entry(2).into());
         store.set(manifest);
 
         assert_eq!(store.path_count(), 2);
@@ -1274,7 +1279,7 @@ mod tests {
             for seed in seeds {
                 manifest
                     .paths
-                    .insert(test_path_hash(*seed), test_entry(*seed));
+                    .insert(test_path_hash(*seed), test_entry(*seed).into());
             }
             manifest
         };
@@ -1309,7 +1314,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn narinfo_waits_for_the_startup_manifest_load() {
         let mut manifest = Manifest::new();
-        manifest.paths.insert(test_path_hash(1), test_entry(1));
+        manifest
+            .paths
+            .insert(test_path_hash(1), test_entry(1).into());
         let store = ManifestStore::new();
         store.set(manifest);
 
@@ -1355,7 +1362,7 @@ mod tests {
                 let hash = test_path_hash(seed as u8);
                 let mut entry = test_entry(seed as u8);
                 entry.nar_size = nar_size;
-                manifest.paths.insert(hash, entry);
+                manifest.paths.insert(hash, entry.into());
                 hash
             })
             .collect();

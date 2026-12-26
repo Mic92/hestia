@@ -393,7 +393,9 @@ impl PipelineContext {
         };
         // `current` is the basis for every dedup decision below; the commit
         // at the end must include all of it (see the merge closure).
-        let current = loaded.merge(known);
+        // Merging into `known` keeps its entries shared with the served
+        // manifest.
+        let current = known.merge(loaded);
         // Reservation floor: never reserve at or below a version we have
         // already seen, even when commit-time lookups regress below it
         // (non-monotonic eventually consistent reads).
@@ -430,7 +432,7 @@ impl PipelineContext {
 
         let mut root_paths: BTreeSet<PathHash> = accessed;
         // Existing entries whose last_pushed clock gets bumped (dedup-skips).
-        let mut bumped: BTreeMap<PathHash, PathEntry> = BTreeMap::new();
+        let mut bumped: BTreeMap<PathHash, Arc<PathEntry>> = BTreeMap::new();
         // Paths that need chunking + upload.
         let mut to_push: Vec<(String, PathInfo)> = Vec::new();
 
@@ -462,8 +464,8 @@ impl PipelineContext {
                 // Already stored: bump the push clock so push-TTL-based
                 // liveness keeps protecting it.
                 root_paths.insert(hash);
-                let mut entry = existing.clone();
-                entry.last_pushed = now;
+                let mut entry = Arc::clone(existing);
+                Arc::make_mut(&mut entry).last_pushed = now;
                 bumped.insert(hash, entry);
                 stats.skipped_existing += 1;
                 continue;
@@ -708,7 +710,7 @@ impl PipelineContext {
 
         for path in prepared {
             stats.pushed += 1;
-            delta.paths.insert(path.hash, path.entry);
+            delta.paths.insert(path.hash, Arc::new(path.entry));
         }
         delta.paths.extend(bumped);
 
@@ -773,7 +775,7 @@ impl PipelineContext {
                 // referencing chunks whose locations are missing (dangling,
                 // unservable, and never healed because later drains see the
                 // path as already stored).
-                let merged = base.merge(current.clone()).merge(delta.clone());
+                let merged = current.clone().merge(base).merge(delta.clone());
                 let encoded = merged
                     .encode()
                     .map_err(|err| GhaError::InvalidResponse(err.to_string()))?;
