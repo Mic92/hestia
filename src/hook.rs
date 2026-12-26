@@ -12,6 +12,8 @@
 //! and so never fires the hook for it again. Failing a build over it is
 //! worse either way. All errors go to stderr only.
 
+use std::fs::File;
+use std::io::Read as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -21,6 +23,9 @@ use crate::protocol::{self, Request};
 
 /// Environment variable Nix sets for post-build-hooks.
 pub const OUT_PATHS_ENV: &str = "OUT_PATHS";
+
+/// Environment variable Nix sets to the derivation that was built.
+pub const DRV_PATH_ENV: &str = "DRV_PATH";
 
 /// How long the hook waits for the daemon before giving up.
 ///
@@ -45,6 +50,45 @@ pub fn collect_paths(arg_paths: &[PathBuf], out_paths_env: Option<&str>) -> Vec<
         .collect()
 }
 
+/// Maximum prefix read from a `.drv` file when checking for fixed outputs.
+const DRV_HEADER_READ_LIMIT: u64 = 4096;
+
+/// Whether a derivation in ATerm form has a fixed output: a single output
+/// with a path, a hash algorithm, and a hash. Anything else counts as not
+/// fixed, so that it is still cached.
+pub fn is_fixed_output(drv: &str) -> bool {
+    // Derive([("out","<path>","<hash algo>","<hash>")],...
+    let Some(rest) = drv.strip_prefix(r#"Derive([("out",""#) else {
+        return false;
+    };
+    let Some((output, _)) = rest.split_once(r#"")],"#) else {
+        return false;
+    };
+    let fields: Vec<&str> = output.split(r#"",""#).collect();
+    matches!(fields[..], [path, algo, hash] if !path.is_empty() && !algo.is_empty() && !hash.is_empty())
+}
+
+/// Read up to [`DRV_HEADER_READ_LIMIT`] bytes from `drv_path` and check
+/// whether its leading valid UTF-8 prefix describes a fixed output.
+fn drv_is_fixed_output(drv_path: &str) -> bool {
+    let Ok(file) = File::open(drv_path) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    if file
+        .take(DRV_HEADER_READ_LIMIT)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return false;
+    }
+    let prefix = match std::str::from_utf8(&buf) {
+        Ok(s) => s,
+        Err(e) => std::str::from_utf8(&buf[..e.valid_up_to()]).unwrap_or(""),
+    };
+    is_fixed_output(prefix)
+}
+
 /// Send paths to the daemon. Returns the number of paths the daemon has
 /// buffered after the add.
 pub async fn send_paths(args: &HookArgs, paths: Vec<String>) -> Result<usize, protocol::Error> {
@@ -54,6 +98,14 @@ pub async fn send_paths(args: &HookArgs, paths: Vec<String>) -> Result<usize, pr
 }
 
 pub async fn run(args: &HookArgs) -> ExitCode {
+    if args.skip_fods
+        && let Ok(drv_path) = std::env::var(DRV_PATH_ENV)
+        && drv_is_fixed_output(&drv_path)
+    {
+        eprintln!("hestia hook: skipping fixed-output derivation {drv_path}");
+        return ExitCode::SUCCESS;
+    }
+
     let out_paths = std::env::var(OUT_PATHS_ENV).ok();
     let paths = collect_paths(&args.paths, out_paths.as_deref());
 
@@ -124,5 +176,31 @@ mod tests {
         assert!(collect_paths(&[], None).is_empty());
         assert!(collect_paths(&[], Some("")).is_empty());
         assert!(collect_paths(&[], Some("   \n  ")).is_empty());
+    }
+
+    #[test]
+    fn only_a_single_output_with_path_and_hash_is_fixed() {
+        let fixed = |outputs: &str| is_fixed_output(&format!("Derive([{outputs}],[],[])"));
+        assert!(fixed(r#"("out","/nix/store/a-src","r:sha256","beef")"#));
+        // input-addressed
+        assert!(!fixed(r#"("out","/nix/store/a-pkg","","")"#));
+        // missing hash algorithm
+        assert!(!fixed(r#"("out","/nix/store/a-src","","beef")"#));
+        // content-addressed, path not known before the build
+        assert!(!fixed(r#"("out","","r:sha256","")"#));
+        assert!(!fixed(
+            r#"("out","/nix/store/a-pkg","",""),("dev","/nix/store/b-pkg-dev","","")"#
+        ));
+        assert!(!is_fixed_output(""));
+    }
+
+    #[test]
+    fn drv_is_fixed_output_ignores_trailing_non_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let drv = dir.path().join("non-utf8.drv");
+        let mut bytes = br#"Derive([("out","/nix/store/a-src","sha256","beef")],["#.to_vec();
+        bytes.extend_from_slice(&[0xff, 0xfe]);
+        std::fs::write(&drv, bytes).unwrap();
+        assert!(drv_is_fixed_output(drv.to_str().unwrap()));
     }
 }

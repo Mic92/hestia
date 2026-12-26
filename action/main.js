@@ -256,12 +256,17 @@ async function installBinary(installDir) {
 /** Write the post-build-hook shim (Nix needs a program, not a subcommand). */
 function writeHookShim(installDir, hestiaBin, socket) {
   const shim = path.join(installDir, 'post-build-hook');
+  const skipFods = getInput('skip-fods') === 'true';
+  // An unknown flag would fail the hook, and with it every build.
+  if (skipFods && !spawnSync(hestiaBin, ['hook', '--help']).stdout?.includes('--skip-fods')) {
+    fail('skip-fods needs a hestia binary that supports `hestia hook --skip-fods`');
+  }
   fs.writeFileSync(
     shim,
     '#!/bin/sh\n' +
       '# Forwards $OUT_PATHS of every local build to the hestia daemon.\n' +
       '# Always exits 0: a failing post-build-hook would fail the build itself.\n' +
-      `exec "${hestiaBin}" hook --socket "${socket}"\n`
+      `exec "${hestiaBin}" hook --socket "${socket}"${skipFods ? ' --skip-fods' : ''}\n`
   );
   fs.chmodSync(shim, 0o755);
   return shim;

@@ -95,6 +95,12 @@ inputs:
       stay on upstream caches).
     required: false
     default: "false"
+  skip-fods:
+    description: >
+      Do not cache the outputs of fixed-output derivations, such as fetched
+      sources.
+    required: false
+    default: "false"
   wait-manifest-version:
     description: >
       Wait up to 60s at daemon startup until the cache manifest has at least

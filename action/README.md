@@ -88,6 +88,7 @@ integration tests use it.
 | `read-only` | `false` | Substitute from the cache but never write to it (no post-build-hook, no drain). |
 | `no-hook` | `false` | Skip installing `post-build-hook` while keeping the daemon writable (register outputs explicitly via `hestia hook`). |
 | `no-closure` | `false` | Cache built paths only, without their runtime closure. |
+| `skip-fods` | `false` | Do not cache the outputs of fixed-output derivations, such as fetched sources. |
 
 ## Garbage collection
 
