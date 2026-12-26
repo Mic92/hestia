@@ -657,11 +657,11 @@ const ZSTD_LEVEL: i32 = 9;
 
 /// Decompression bound for stored manifest blobs.
 ///
-/// The GHA cache is not trusted storage. Without a bound, a small zstd bomb
-/// would abort every serve, drain, and GC in the allocator. A 28 GiB NAR /
-/// 4.4k-path workload measured ~70 MiB of manifest CBOR, so 256 MiB leaves
-/// headroom while an over-long stream surfaces as a normal decode error.
-const MAX_MANIFEST_CBOR_BYTES: u64 = 256 * 1024 * 1024;
+/// A corrupt blob then surfaces as a decode error, not as an abort in the
+/// allocator. Whoever can write a manifest already decides what is
+/// substituted, so the bound guards against nothing else. Busy
+/// repositories reached 256 MiB within weeks.
+const MAX_MANIFEST_CBOR_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Parse the CBOR of a stored manifest blob from the decompression stream,
 /// so that it is never held in full.
@@ -673,7 +673,7 @@ fn decode_wire<T: serde::de::DeserializeOwned>(data: &[u8], bound: u64) -> Resul
     let wire = ciborium::from_reader(&mut cbor);
     if cbor.get_ref().limit() == 0 {
         return Err(Error::InvalidEncoding(format!(
-            "manifest decompresses past the {bound}-byte bound (corrupt or malicious data)"
+            "manifest decompresses past the {bound}-byte bound"
         )));
     }
     Ok(wire?)
