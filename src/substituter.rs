@@ -115,9 +115,10 @@ struct ManifestView {
     /// (0 = unknown or no manifest yet).
     version: u64,
     /// Packs observed to be evicted from the cache. Affected paths 404
-    /// already at narinfo time. Lives inside the view so every manifest
-    /// replacement starts from an empty set.
-    missing_packs: Mutex<BTreeSet<PackHash>>,
+    /// already at narinfo time. Shared by the views of one version, as a
+    /// request marks packs on the view it started with. A newer manifest
+    /// starts from an empty set.
+    missing_packs: Arc<Mutex<BTreeSet<PackHash>>>,
 }
 
 impl ManifestView {
@@ -175,7 +176,7 @@ impl ManifestView {
             by_nar_hash,
             pack_index,
             version,
-            missing_packs: Mutex::new(BTreeSet::new()),
+            missing_packs: Arc::default(),
         }
     }
 }
@@ -215,22 +216,25 @@ impl ManifestStore {
     ///
     /// A load of the served version is merged in: other refs also read the
     /// default branch's manifest, which changes without their own version
-    /// changing, and two such loads cannot be ordered. If the merge adds
-    /// nothing, the view and its evicted-pack marks are kept.
+    /// changing, and two such loads cannot be ordered. The merged view keeps
+    /// the evicted-pack marks.
     pub fn set_version_if_newer(&self, manifest: Manifest, version: u64) {
         let mut inner = self.inner.write().expect("manifest lock poisoned");
-        let manifest = match version.cmp(&inner.version) {
+        let (manifest, missing_packs) = match version.cmp(&inner.version) {
             std::cmp::Ordering::Less => return,
-            std::cmp::Ordering::Greater => manifest,
+            std::cmp::Ordering::Greater => (manifest, Arc::default()),
             std::cmp::Ordering::Equal => {
                 let merged = inner.manifest.clone().merge(manifest);
                 if merged == inner.manifest {
                     return;
                 }
-                merged
+                (merged, Arc::clone(&inner.missing_packs))
             }
         };
-        *inner = Arc::new(ManifestView::new(manifest, version));
+        *inner = Arc::new(ManifestView {
+            missing_packs,
+            ..ManifestView::new(manifest, version)
+        });
     }
 
     /// The served manifest and its version (clone; manifests are small).
@@ -1292,6 +1296,11 @@ mod tests {
 
         store.set_version_if_newer(manifest(&[3]), 1);
         assert_eq!(paths(&store), [1, 2, 3].map(test_path_hash));
+        // A request still on the old view marks packs for the new one too.
+        assert!(Arc::ptr_eq(
+            &view.missing_packs,
+            &store.view().missing_packs
+        ));
 
         store.set_version_if_newer(manifest(&[4]), 0);
         assert_eq!(paths(&store), [1, 2, 3].map(test_path_hash));
