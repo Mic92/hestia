@@ -760,9 +760,8 @@ pub struct GcContext {
     /// SaveMutable family prefix (always [`MANIFEST_PREFIX`] in production;
     /// tests use distinct prefixes).
     pub manifest_prefix: String,
-    /// Default branch ref. GC only judges entries on it; `None` judges
-    /// every ref.
-    pub default_ref: Option<String>,
+    /// Default branch ref. GC only judges entries on it.
+    pub default_ref: String,
     pub policy: GcPolicy,
 }
 
@@ -775,11 +774,7 @@ impl GcContext {
     /// branch. GC cannot read other refs' manifests, so it cannot tell which
     /// of their packs are live. GitHub evicts those.
     fn judges(&self, entry: &CacheEntry) -> bool {
-        entry.version == self.twirp.version()
-            && self
-                .default_ref
-                .as_ref()
-                .is_none_or(|default_ref| entry.ref_name == *default_ref)
+        entry.version == self.twirp.version() && entry.ref_name == self.default_ref
     }
 
     /// Load the current manifest, or an empty one if none exists yet.
@@ -1147,7 +1142,7 @@ impl GcContext {
         for pack in packs {
             if !self
                 .rest
-                .delete_by_key(&pack_cache_key(pack), self.default_ref.as_deref())
+                .delete_by_key(&pack_cache_key(pack), Some(&self.default_ref))
                 .await?
                 .is_empty()
             {
@@ -1165,7 +1160,7 @@ impl GcContext {
         for key in keys {
             if !self
                 .rest
-                .delete_by_key(key, self.default_ref.as_deref())
+                .delete_by_key(key, Some(&self.default_ref))
                 .await?
                 .is_empty()
             {
@@ -1191,11 +1186,7 @@ impl GcContext {
         // serves a ref its own entries first, so these hide the default
         // branch's manifests from it.
         let stray = |entry: &CacheEntry| {
-            family == self.manifest_prefix
-                && self
-                    .default_ref
-                    .as_ref()
-                    .is_some_and(|default_ref| entry.ref_name != *default_ref)
+            family == self.manifest_prefix && entry.ref_name != self.default_ref
         };
         let prefix = format!("{family}#");
         let entries = self.rest.list_caches(&prefix).await?;
@@ -1315,12 +1306,23 @@ pub async fn run(args: &GcArgs) -> ExitCode {
         }
     };
 
+    // Without it, GC would take the packs of other refs for orphans, as it
+    // cannot read their manifests.
+    let Some(default_ref) = crate::gha::default_ref() else {
+        eprintln!(
+            "hestia gc: cannot tell which ref is the default branch\n\
+             hint: GITHUB_EVENT_PATH must name an event payload with \
+             repository.default_branch"
+        );
+        return ExitCode::FAILURE;
+    };
+
     let context = GcContext {
         twirp,
         rest,
         http,
         manifest_prefix: MANIFEST_PREFIX.to_string(),
-        default_ref: crate::gha::default_ref(),
+        default_ref,
         policy: GcPolicy {
             path_grace: args.grace * SECS_PER_DAY,
             push_ttl: args.push_ttl * SECS_PER_DAY,
