@@ -19,6 +19,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use crate::gha::rest::{TRANSIENT_RETRIES, TRANSIENT_RETRY_DELAY};
 use crate::gha::{Error, blob};
 
 /// Cache `version` namespace: sha256 of "hestia-2".
@@ -369,10 +370,22 @@ impl TwirpClient {
                 .collect(),
             version: self.version.clone(),
         };
-        match self
-            .call::<_, GetCacheEntryDownloadUrlResponse>("GetCacheEntryDownloadURL", &request)
-            .await
-        {
+        let mut retries = TRANSIENT_RETRIES;
+        let mut delay = TRANSIENT_RETRY_DELAY;
+        let response = loop {
+            let response = self
+                .call::<_, GetCacheEntryDownloadUrlResponse>("GetCacheEntryDownloadURL", &request)
+                .await;
+            match &response {
+                Err(err) if retries > 0 && is_transient(err) => {
+                    retries -= 1;
+                    tokio::time::sleep(delay).await;
+                    delay *= 2;
+                }
+                _ => break response,
+            }
+        };
+        match response {
             // ok=true with empty fields is a protocol violation; forwarding
             // it would surface later as a misleading key-parse or URL error.
             Ok(response) if response.ok => {
@@ -392,6 +405,19 @@ impl TwirpClient {
             Err(Error::Twirp { code, .. }) if code == "not_found" => Ok(DownloadUrl::Miss),
             Err(err) => Err(err),
         }
+    }
+}
+
+/// Whether a failed call may succeed when repeated.
+fn is_transient(err: &Error) -> bool {
+    match err {
+        Error::Twirp { code, .. } => {
+            matches!(
+                code.as_str(),
+                "unavailable" | "internal" | "deadline_exceeded"
+            )
+        }
+        err => blob::is_transient(err),
     }
 }
 

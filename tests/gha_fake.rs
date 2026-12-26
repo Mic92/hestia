@@ -17,6 +17,18 @@ use support::common::store_entry;
 use support::fake_gha::FakeGha;
 
 #[tokio::test]
+async fn lookup_retries_while_the_service_is_unavailable() {
+    let fake = FakeGha::start().await;
+    let http = reqwest::Client::new();
+    let twirp = fake.twirp(&http);
+    store_entry(&twirp, &http, "m#1", b"manifest").await;
+
+    fake.fail_lookups(2);
+    let lookup = twirp.get_download_url("m#", &[]).await.unwrap();
+    assert!(matches!(lookup, DownloadUrl::Hit { .. }), "{lookup:?}");
+}
+
+#[tokio::test]
 async fn blob_round_trip() {
     let fake = FakeGha::start().await;
     let http = reqwest::Client::new();
