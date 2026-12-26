@@ -124,7 +124,7 @@ async fn quota_exhaustion_fails_gracefully_and_gc_cleans_orphaned_packs() {
         rest: fake.rest(&http),
         http: http.clone(),
         manifest_prefix: MANIFEST_PREFIX.to_string(),
-        default_ref: None,
+        default_ref: "refs/heads/main".to_string(),
         policy: GcPolicy::default(),
     };
     let pack_created = packs[0].created_unix().unwrap_or(0);
@@ -252,7 +252,7 @@ async fn gc_refuses_to_act_on_a_corrupt_manifest() {
         rest: fake.rest(&http),
         http: http.clone(),
         manifest_prefix: MANIFEST_PREFIX.to_string(),
-        default_ref: None,
+        default_ref: "refs/heads/main".to_string(),
         policy: GcPolicy::default(),
     };
 

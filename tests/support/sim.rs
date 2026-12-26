@@ -144,7 +144,7 @@ impl SimCache {
             rest: self.rest.clone(),
             http: self.http.clone(),
             manifest_prefix: MANIFEST_PREFIX.to_string(),
-            default_ref: Some("refs/heads/main".to_string()),
+            default_ref: "refs/heads/main".to_string(),
             policy,
         }
     }

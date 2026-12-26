@@ -47,10 +47,10 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
 
 /// Retries for transient failures (5xx, dropped connections), mirroring the
 /// data plane's policy in [`crate::gha::blob`].
-const TRANSIENT_RETRIES: u32 = 3;
+pub(super) const TRANSIENT_RETRIES: u32 = 3;
 
 /// First transient-retry delay; doubles per attempt.
-const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(500);
+pub(super) const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// Build the caches collection URL for a repository.
 fn caches_url(api_url: &str, repo: &str) -> String {

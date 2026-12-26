@@ -95,6 +95,8 @@ struct Inner {
     /// When set, every CreateCacheEntry is refused with a write-denied
     /// response (models a read-only runtime token: check_run, fork PR).
     deny_writes: bool,
+    /// Number of upcoming download lookups that fail as unavailable.
+    lookup_failures: u64,
     /// Number of upcoming blob GETs whose connection gets dropped mid-body.
     blob_read_failures: u64,
     /// While > 0, download lookups pretend the newest matching entry does
@@ -256,6 +258,10 @@ async fn twirp_download_url(State(state): State<AppState>, body: Bytes) -> Respo
         return twirp_error(StatusCode::BAD_REQUEST, "malformed", "bad json");
     };
     let mut inner = state.inner.lock().unwrap();
+    if inner.lookup_failures > 0 {
+        inner.lookup_failures -= 1;
+        return twirp_error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "try again");
+    }
 
     // Fidelity note (verified against the production service): only
     // `restore_keys` are consulted, as ordered prefix matches with the
@@ -652,6 +658,7 @@ impl FakeGha {
             twirp_calls_until_401: None,
             creates_until_quota: None,
             deny_writes: false,
+            lookup_failures: 0,
             blob_read_failures: 0,
             stale_lookups_remaining: 0,
             stale_lookups_after: 0,
@@ -730,6 +737,11 @@ impl FakeGha {
     /// read-only runtime token (check_run, fork pull_request).
     pub fn deny_writes(&self) {
         self.inner.lock().unwrap().deny_writes = true;
+    }
+
+    /// Fail the next `lookups` download lookups as unavailable.
+    pub fn fail_lookups(&self, lookups: u64) {
+        self.inner.lock().unwrap().lookup_failures = lookups;
     }
 
     /// Twirp client pointed at this fake.
