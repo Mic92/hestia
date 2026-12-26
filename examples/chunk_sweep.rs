@@ -131,7 +131,7 @@ async fn sweep(
     store_dir: &str,
     dump_dir: Option<&str>,
 ) -> SweepResult {
-    let mut paths: BTreeMap<PathHash, PathEntry> = BTreeMap::new();
+    let mut paths: BTreeMap<PathHash, std::sync::Arc<PathEntry>> = BTreeMap::new();
     let mut chunks: BTreeMap<ChunkHash, ChunkLocation> = BTreeMap::new();
     let mut packs: BTreeMap<PackHash, PackInfo> = BTreeMap::new();
     let mut roots: BTreeMap<String, Root> = BTreeMap::new();
@@ -220,7 +220,8 @@ async fn sweep(
                     tree: chunked.tree,
                     last_reachable: 0,
                     last_pushed: 0,
-                },
+                }
+                .into(),
             );
         }
 

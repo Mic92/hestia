@@ -1456,7 +1456,8 @@ mod tests {
                     tree: tree_of(chunks),
                     last_reachable,
                     last_pushed,
-                },
+                }
+                .into(),
             );
             self
         }
@@ -2325,7 +2326,8 @@ mod tests {
                 tree: tree_of(&[2]),
                 last_reachable: 0,
                 last_pushed: NOW,
-            },
+            }
+            .into(),
         );
         v2.roots.insert(
             "main".to_string(),
