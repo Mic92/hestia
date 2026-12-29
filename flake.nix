@@ -81,6 +81,10 @@
           package = self.packages.${system}.default;
           clippy = (craneFor pkgs).clippy;
           tests = (craneFor pkgs).tests;
+          action-tests = pkgs.runCommand "action-tests" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
+            node --test ${self}/tests/action.test.js
+            touch $out
+          '';
           gha-real-tests = self.packages.${system}.gha-real-tests;
           # Input sources end up in the binary cache, so later runs
           # substitute them instead of re-fetching from GitHub.

@@ -77,6 +77,38 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const apiBase = process.env.GITHUB_API_URL || 'https://api.github.com';
 const serverBase = process.env.GITHUB_SERVER_URL || 'https://github.com';
 
+/** Retries for transient failures, mirroring the daemon's policy in src/gha/rest.rs. */
+const TRANSIENT_RETRIES = 3;
+
+/** First retry delay in milliseconds; doubles per attempt. */
+const TRANSIENT_RETRY_DELAY = 500;
+
+/**
+ * GET `url`, retrying 5xx, 429 and network errors. Any other status is an
+ * answer, and the caller has to judge it. The body is read here because the
+ * connection can also drop halfway through it.
+ */
+async function fetchWithRetry(url, options) {
+  let delay = TRANSIENT_RETRY_DELAY;
+  for (let retries = TRANSIENT_RETRIES; ; retries--) {
+    let reason;
+    try {
+      const response = await fetch(url, options);
+      const { ok, status } = response;
+      if (retries === 0 || (status < 500 && status !== 429)) {
+        return { ok, status, body: Buffer.from(await response.arrayBuffer()) };
+      }
+      reason = `HTTP ${status}`;
+    } catch (error) {
+      if (retries === 0) throw error;
+      reason = error.cause || error;
+    }
+    console.log(`hestia-cache: ${reason} for ${url}; retrying in ${delay}ms`);
+    await sleep(delay);
+    delay *= 2;
+  }
+}
+
 /**
  * Compare release tags like v0.1.0-alpha.10: dot/dash segments compared
  * numerically where numeric, with a release outranking its prereleases.
@@ -152,11 +184,11 @@ async function verifyAttestation(repo, assetName, digest, token) {
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
-  const response = await fetch(url, { headers });
+  const response = await fetchWithRetry(url, { headers });
   if (!response.ok) {
     fail(`attestation lookup failed: HTTP ${response.status} for ${url}`);
   }
-  const attestations = (await response.json()).attestations || [];
+  const attestations = JSON.parse(response.body).attestations || [];
   if (attestations.length === 0) {
     fail(
       `no build attestation found for ${assetName} (sha256:${digest}) in ${repo}; ` +
@@ -198,11 +230,11 @@ async function resolveVersion(version) {
   const headers = { Accept: 'application/vnd.github+json' };
   const token = getInput('github-token');
   if (token) headers.Authorization = `Bearer ${token}`;
-  const response = await fetch(url, { headers });
+  const response = await fetchWithRetry(url, { headers });
   if (!response.ok) {
     fail(`failed to resolve latest release: HTTP ${response.status} from ${url}`);
   }
-  const releases = (await response.json()).filter((r) => !r.draft);
+  const releases = JSON.parse(response.body).filter((r) => !r.draft);
   if (!releases.length) {
     fail(`no published releases found for ${repo}`);
   }
@@ -240,11 +272,11 @@ async function installBinary(installDir) {
     const assetName = `hestia-${arch}-${process.platform}`;
     const url = `${serverBase}/${repo}/releases/download/${version}/${assetName}`;
     console.log(`hestia-cache: downloading ${url}`);
-    const response = await fetch(url, { redirect: 'follow' });
+    const response = await fetchWithRetry(url, { redirect: 'follow' });
     if (!response.ok) {
       fail(`download failed: HTTP ${response.status} for ${url}`);
     }
-    const data = Buffer.from(await response.arrayBuffer());
+    const data = response.body;
     const digest = crypto.createHash('sha256').update(data).digest('hex');
     await verifyAttestation(repo, assetName, digest, getInput('github-token'));
     fs.writeFileSync(target, data);
