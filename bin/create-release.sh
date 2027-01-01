@@ -74,12 +74,6 @@ git pull --ff-only origin main
 git tag "$tag"
 git push origin "$tag"
 
-# Move the floating major-version tag (e.g. v1) so README's `@v1` ref
-# always tracks the latest 1.x release, matching GitHub Actions convention.
-major_tag="v${version%%.*}"
-git tag -f "$major_tag"
-git push -f origin "$major_tag"
-
 echo "waiting for the release workflow..."
 # The run may take a moment to appear after the tag push.
 run_id=""
@@ -99,11 +93,16 @@ gh run watch "$run_id" --exit-status
 # the newest non-draft release, so CI dogfoods this one once published.
 echo
 echo "draft release created:"
-gh release view "$tag" --json url --jq .url
+gh release view "$tag" --json url --jq .url || echo "$tag"
 echo "edit the notes and publish it; waiting..."
-while [[ "$(gh release view "$tag" --json isDraft --jq .isDraft)" == "true" ]]; do
+until is_draft=$(gh release view "$tag" --json isDraft --jq .isDraft) && [[ $is_draft == false ]]; do
   sleep 10
 done
+
+# Only move the major tag once "version: inherit" can download the binary.
+major_tag="v${version%%.*}"
+git tag -f "$major_tag" "$tag"
+git push -f origin "$major_tag"
 
 echo
 echo "released ${tag}:"

@@ -183,11 +183,18 @@ async function verifyAttestation(repo, assetName, digest, token) {
 }
 
 /**
- * Resolve "latest" to the actual tag name of the newest GitHub release.
- * Falls back to the GitHub API for the repository this action was loaded
- * from, so forks resolve their own releases.
+ * Resolve "inherit" from the action's Cargo.toml and "latest" from the
+ * GitHub API for the repository this action was loaded from, so forks
+ * resolve their own releases. Explicit tags pass through unchanged.
  */
 async function resolveVersion(version) {
+  if (version === 'inherit') {
+    // Like bin/create-release.sh, use the first version line in Cargo.toml.
+    const manifest = fs.readFileSync(path.join(__dirname, '..', 'Cargo.toml'), 'utf8');
+    const match = manifest.match(/^version = "([^"]+)"/m);
+    if (!match) fail("cannot resolve 'inherit' from Cargo.toml");
+    return `v${match[1]}`;
+  }
   if (version !== 'latest') return version;
   const repo = process.env.GITHUB_ACTION_REPOSITORY || 'Mic92/hestia';
   // /releases/latest skips prereleases, so list recent releases and pick
