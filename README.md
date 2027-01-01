@@ -220,6 +220,10 @@ commit SHA with `version: inherit`:
     version: inherit
 ```
 
+On an untagged commit, `inherit` downloads the release specified in the
+action's `Cargo.toml`. That binary can be older than the action code and
+may lack support for newer inputs.
+
 | Input | Default | Description |
 |---|---|---|
 | `binary` | — | Path to a pre-built hestia binary. Takes precedence over `version`. |

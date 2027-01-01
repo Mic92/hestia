@@ -19,8 +19,9 @@ inputs:
   version:
     description: >
       Hestia release tag, "latest" for the newest release, or "inherit"
-      for the version in this action's Cargo.toml. The downloaded binary
-      is verified against GitHub's build provenance attestations.
+      for the version in this action's Cargo.toml. On untagged commits,
+      that binary may be older than the action code. The download is
+      verified against GitHub's build provenance attestations.
     required: false
     default: "latest"
   github-token:
