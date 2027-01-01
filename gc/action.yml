@@ -16,9 +16,9 @@ inputs:
     default: ""
   version:
     description: >
-      Hestia release tag to download from GitHub releases, or "latest" to
-      auto-resolve the newest release. Verified against GitHub's build
-      provenance attestations before it runs.
+      Hestia release tag, "latest" for the newest release, or "inherit"
+      for the version in this action's Cargo.toml. The downloaded binary
+      is verified against GitHub's build provenance attestations.
     required: false
     default: "latest"
   github-token:

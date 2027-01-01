@@ -211,10 +211,19 @@ GitHub's own cache access scoping (who may read or write entries, see
 
 All inputs are optional; the defaults work for the quick start above.
 
+To pin the action and binary together, use a release tag or its full
+commit SHA with `version: inherit`:
+
+```yaml
+- uses: Mic92/hestia@<release-tag-or-full-commit-sha>
+  with:
+    version: inherit
+```
+
 | Input | Default | Description |
 |---|---|---|
 | `binary` | — | Path to a pre-built hestia binary. Takes precedence over `version`. |
-| `version` | latest release | Release tag to download (e.g. `v1.0.0`). The download is verified against GitHub's build attestations. |
+| `version` | latest release | Release tag, `latest`, or `inherit` to use the version in the action's own `Cargo.toml`. The download is verified against GitHub's build attestations. |
 | `github-token` | `${{ github.token }}` | Token for the attestation API lookup. |
 | `listen` | `127.0.0.1:37515` | Substituter listen address. |
 | `socket` | `/tmp/hestia/hook.sock` | Post-build-hook unix socket path. |
