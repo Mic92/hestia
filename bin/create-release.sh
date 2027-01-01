@@ -93,11 +93,9 @@ gh run watch "$run_id" --exit-status
 # the newest non-draft release, so CI dogfoods this one once published.
 echo
 echo "draft release created:"
-gh release view "$tag" --json url --jq .url
+gh release view "$tag" --json url --jq .url || echo "$tag"
 echo "edit the notes and publish it; waiting..."
-while true; do
-  is_draft=$(gh release view "$tag" --json isDraft --jq .isDraft)
-  [[ $is_draft == false ]] && break
+until is_draft=$(gh release view "$tag" --json isDraft --jq .isDraft) && [[ $is_draft == false ]]; do
   sleep 10
 done
 
